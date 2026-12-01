@@ -8,7 +8,7 @@ require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/hashicorp/go-retryablehttp v0.7.8
 	github.com/oakwood-commons/httpc v0.4.0
-	github.com/oakwood-commons/scafctl-plugin-sdk v0.19.0
+	github.com/oakwood-commons/scafctl-plugin-sdk v0.20.0
 	github.com/stretchr/testify v1.12.1
 	google.golang.org/grpc v1.85.0
 )
