@@ -1,0 +1,74 @@
+# Minimal runnable example exercising the github provider plugin.
+#
+# Local plugin setup (optional before publishing):
+#   scafctl run action build
+#   scafctl build plugin --force --name github --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-github$(go env GOEXE)"
+#
+# Validate / Dry-run:
+#   scafctl validate -f examples/solution.yaml
+#   scafctl run solution -f examples/solution.yaml --dry-run
+apiVersion: scafctl.io/v1
+kind: Solution
+
+metadata:
+  name: github-example
+  version: 1.0.0
+  displayName: GitHub Provider Example
+  description: Minimal example solution demonstrating issue creation with the github provider plugin.
+  category: examples
+  tags:
+    - example
+    - github
+    - api
+
+bundle:
+  plugins:
+    - name: github
+      kind: provider
+      version: ">=0.1.0"
+
+spec:
+  resolvers:
+    repoOwner:
+      type: string
+      description: Target GitHub repository owner
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value: my-org
+
+    repoName:
+      type: string
+      description: Target GitHub repository name
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value: my-repo
+
+  workflow:
+    actions:
+      create-issue:
+        description: Create an example issue in the target repository
+        provider: github
+        inputs:
+          operation: create_issue
+          owner:
+            rslvr: repoOwner
+          repo:
+            rslvr: repoName
+          title: "Example issue from scafctl"
+          body: "Created via the github provider plugin."
+          labels:
+            - documentation
+
+      report:
+        description: Report the completed GitHub operation
+        dependsOn:
+          - create-issue
+        provider: message
+        inputs:
+          type: success
+          message:
+            expr: '"Completed GitHub operation: " + __actions["create-issue"].results.operation'

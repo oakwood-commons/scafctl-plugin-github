@@ -9,6 +9,7 @@ A [scafctl](https://github.com/oakwood-commons/scafctl) plugin that provides the
 | **from** | Read data from GitHub (repos, files, issues, PRs, releases, branches, tags) |
 | **transform** | Transform data using GitHub API responses |
 | **action** | Write operations (create issues, PRs, commits, releases, repos, labels, etc.) |
+| **state** | Persist and load JSON state files via signed commits (`state_load`, `state_save`, `state_delete`) |
 
 ## Supported Operations
 
@@ -26,17 +27,26 @@ A [scafctl](https://github.com/oakwood-commons/scafctl) plugin that provides the
 
 ## Installation
 
-```bash
-# Build from source
-task build
+~~~bash
+# Install from catalog
+scafctl plugins install github
 
-# Or install from OCI registry
-scafctl plugin install oci://ghcr.io/oakwood-commons/scafctl-plugin-github:latest
-```
+# Or build and install locally
+scafctl run action build
+scafctl build plugin --force --name github --kind provider --version 0.1.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-github$(go env GOEXE)"
+~~~
 
 ## Usage
 
-Register this plugin in your scafctl configuration, then reference the **github** provider in your solutions:
+Declare the `github` plugin in `bundle.plugins` and reference the **github** provider in your solutions (see [examples/solution.yaml](examples/solution.yaml) for a minimal runnable example):
+
+~~~yaml
+bundle:
+  plugins:
+    - name: github
+      kind: provider
+      version: ">=0.1.0"
+~~~
 
 ```yaml
 # Get repository info
@@ -221,19 +231,35 @@ For GitHub Enterprise, set the `api_base` input to your instance URL.
 
 ## Development
 
-```bash
-# Run tests
-task test
+Tasks are defined in [actions.yaml](actions.yaml) and executed with `scafctl`:
 
-# Run linter
-task lint
+~~~bash
+scafctl run action test          # Run unit tests with -race
+scafctl run action test-cover    # Run tests with atomic coverage
+scafctl run action format-check  # Check gofmt -s formatting
+scafctl run action lint          # Run golangci-lint
+scafctl run action lint-fix      # Run golangci-lint with auto-fix
+scafctl run action build         # Build dist/scafctl-plugin-github
+scafctl run action bench         # Run benchmarks
+scafctl run action clean         # Remove build and coverage artifacts
+scafctl run action ci            # Full local CI pipeline (format-check, lint, test, build)
+~~~
 
-# Build
-task build
+## Local Testing
 
-# Full CI pipeline
-task ci
-```
+~~~bash
+# Build and install as a local catalog artifact
+scafctl run action build
+scafctl build plugin --force --name github --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-github$(go env GOEXE)"
+
+# Validate and dry-run the bundled example solution
+scafctl validate -f examples/solution.yaml
+scafctl run solution -f examples/solution.yaml --dry-run
+~~~
+
+## Release
+
+Pushing a signed `vX.Y.Z` tag triggers [.github/workflows/release.yaml](.github/workflows/release.yaml), which invokes the shared `oakwood-commons/.github/.github/workflows/plugin-release.yml@v1` workflow using the built-in `GITHUB_TOKEN` (no static PAT required): it runs `-race` tests, builds multi-platform GoReleaser archives with keyless Cosign checksum signing, publishes and signs the OCI catalog artifact, and refreshes and verifies the catalog index.
 
 ## Contributing
 

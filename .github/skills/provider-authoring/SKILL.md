@@ -239,9 +239,9 @@ func BenchmarkProvider_Execute_DryRun(b *testing.B) {
 ## Build and Test
 
 ~~~bash
-task build    # Build the plugin binary
-task test     # Run tests with -race
-task lint     # Run golangci-lint
-task bench    # Run benchmarks
-task ci       # Full CI pipeline (lint + test + build)
+scafctl run action build  # Build the plugin binary
+scafctl run action test   # Run tests with -race
+scafctl run action lint   # Run golangci-lint
+scafctl run action bench  # Run benchmarks
+scafctl run action ci     # Full CI pipeline (format-check + lint + test + build)
 ~~~

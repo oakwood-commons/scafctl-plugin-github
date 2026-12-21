@@ -84,7 +84,7 @@ For each approved actionable comment:
 
 After all fixes are applied:
 1. Run `go build ./...` and `go vet ./...`
-2. Run `task test`
+2. Run `scafctl run action test` and `scafctl run action lint`
 3. Fix any errors introduced by the changes
 
 ### Phase 5: Respond & Resolve
