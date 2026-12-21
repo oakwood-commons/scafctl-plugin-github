@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to test (e.g. 0.4.5)'
+        description: 'Version to test for debug-auth (e.g. 0.4.5)'
         required: true
       step:
         description: 'Which step to test'
@@ -12,110 +12,124 @@ on:
         type: choice
         options:
           - index-only
-          - push-and-index
           - debug-auth
           - check-token
 
-permissions:
-  contents: read
-  packages: write
+permissions: {}
 
 jobs:
   test-publish:
     name: Test Publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - name: Validate version input
+        if: inputs.step == 'debug-auth'
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid version '${INPUT_VERSION}': must match X.Y.Z or X.Y.Z-prerelease."
+            exit 1
+          fi
+
       - name: Install scafctl
+        if: inputs.step == 'index-only'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
           gh release download --repo oakwood-commons/scafctl \
             --pattern 'scafctl_*_Linux_x86_64.tar.gz' \
+            --pattern 'scafctl_*_SHA256SUMS' \
             --dir "${TMP_DIR}"
+          (
+            cd "${TMP_DIR}"
+            sha256sum --ignore-missing -c scafctl_*_SHA256SUMS
+          )
           tar xzf "${TMP_DIR}"/scafctl_*_Linux_x86_64.tar.gz -C "${TMP_DIR}"
-          sudo mv "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
-          rm -rf "${TMP_DIR}"
+          sudo install -m 0755 "${TMP_DIR}/scafctl" /usr/local/bin/scafctl
 
       - name: Install crane
+        if: inputs.step == 'debug-auth'
         uses: imjasonh/setup-crane@feee3b6bb0d4c68370f256a4502498c9227e5c6b # v0.7
 
-      - name: Check CATALOG_PUSH_TOKEN validity
+      - name: Check GITHUB_TOKEN validity
         if: inputs.step == 'check-token'
         env:
-          TOKEN: ${{ secrets.CATALOG_PUSH_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_FULL: ${{ github.repository }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          echo "=== Token introspection via GitHub API ==="
-          RESPONSE=$(curl -s -w "\n%{http_code}" -H "Authorization: token ${TOKEN}" https://api.github.com/user)
-          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
-          BODY=$(echo "$RESPONSE" | head -n -1)
+          set -euo pipefail
+          echo "=== Repository access check via GitHub API ==="
+          HTTP_CODE="$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${TOKEN}" "https://api.github.com/repos/${REPO_FULL}")"
           echo "HTTP status: ${HTTP_CODE}"
-          if [ "$HTTP_CODE" = "200" ]; then
-            echo "Token owner: $(echo "$BODY" | jq -r '.login')"
-            echo "Token type: valid PAT"
-          elif [ "$HTTP_CODE" = "401" ]; then
-            echo "TOKEN IS INVALID OR EXPIRED"
-            echo "$BODY" | jq -r '.message' 2>/dev/null || echo "$BODY"
-          else
-            echo "Unexpected status"
-            echo "$BODY" | jq . 2>/dev/null || echo "$BODY"
+          if [[ "${HTTP_CODE}" != "200" ]]; then
+            echo "::error::Unexpected GitHub API HTTP status: ${HTTP_CODE}"
+            exit 1
           fi
-
-          echo ""
-          echo "=== Token scopes ==="
-          curl -s -I -H "Authorization: token ${TOKEN}" https://api.github.com/user 2>/dev/null | grep -i 'x-oauth-scopes'
-
-          echo ""
-          echo "=== Token expiry check ==="
-          curl -s -I -H "Authorization: token ${TOKEN}" https://api.github.com/user 2>/dev/null | grep -i 'github-authentication-token-expiration'
 
           echo ""
           echo "=== GHCR token exchange test ==="
-          GHCR_RESPONSE=$(curl -s -w "\n%{http_code}" -u "USERNAME:${TOKEN}" "https://ghcr.io/token?scope=repository:oakwood-commons/catalog-index:pull,push&service=ghcr.io")
-          GHCR_CODE=$(echo "$GHCR_RESPONSE" | tail -1)
+          GHCR_CODE="$(curl -s -o /dev/null -w "%{http_code}" -u "${GH_ACTOR}:${TOKEN}" "https://ghcr.io/token?scope=repository:${REPO_OWNER}/catalog-index:pull,push&service=ghcr.io")"
           echo "GHCR token exchange HTTP status: ${GHCR_CODE}"
-          if [ "$GHCR_CODE" != "200" ]; then
-            echo "GHCR exchange body:"
-            echo "$GHCR_RESPONSE" | head -n -1 | jq . 2>/dev/null || echo "$GHCR_RESPONSE" | head -n -1
-          else
-            echo "GHCR token exchange: OK"
+          if [[ "${GHCR_CODE}" != "200" ]]; then
+            echo "::error::GHCR token exchange failed with HTTP ${GHCR_CODE}"
+            exit 1
           fi
+          echo "GHCR token exchange: OK"
 
       - name: Debug auth
         if: inputs.step == 'debug-auth'
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           echo "=== GITHUB_TOKEN auth ==="
+          umask 077
           mkdir -p ~/.docker
-          AUTH=$(printf '%s' "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" | base64 -w 0)
+          install -m 0600 /dev/null ~/.docker/config.json
+          AUTH="$(printf '%s' "${GH_ACTOR}:${TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH}"
           printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "${AUTH}" > ~/.docker/config.json
           echo "Testing GITHUB_TOKEN against providers/github..."
-          crane manifest ghcr.io/oakwood-commons/providers/github:${{ inputs.version }} > /dev/null 2>&1 && echo "  READ: OK" || echo "  READ: FAIL"
+          crane manifest "ghcr.io/${REPO_OWNER}/providers/github:${INPUT_VERSION}" > /dev/null 2>&1 && echo "  READ: OK" || echo "  READ: FAIL"
           echo "Testing GITHUB_TOKEN push (dry-run tag)..."
-          crane tag ghcr.io/oakwood-commons/providers/github:${{ inputs.version }} test-push-check 2>&1 && echo "  WRITE: OK" || echo "  WRITE: FAIL"
-          crane delete ghcr.io/oakwood-commons/providers/github:test-push-check 2>/dev/null || true
-
-          echo ""
-          echo "=== CATALOG_PUSH_TOKEN auth ==="
-          AUTH2=$(printf '%s' "${{ github.actor }}:${{ secrets.CATALOG_PUSH_TOKEN }}" | base64 -w 0)
-          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "${AUTH2}" > ~/.docker/config.json
-          echo "Testing CATALOG_PUSH_TOKEN against catalog-index..."
-          crane manifest ghcr.io/oakwood-commons/catalog-index:latest > /dev/null 2>&1 && echo "  READ: OK" || echo "  READ: FAIL"
-          echo "Testing CATALOG_PUSH_TOKEN against providers/github..."
-          crane manifest ghcr.io/oakwood-commons/providers/github:${{ inputs.version }} > /dev/null 2>&1 && echo "  READ: OK" || echo "  READ: FAIL"
+          crane tag "ghcr.io/${REPO_OWNER}/providers/github:${INPUT_VERSION}" test-push-check 2>&1 && echo "  WRITE: OK" || echo "  WRITE: FAIL"
+          crane delete "ghcr.io/${REPO_OWNER}/providers/github:test-push-check" 2>/dev/null || true
+          echo "Testing GITHUB_TOKEN against catalog-index..."
+          crane manifest "ghcr.io/${REPO_OWNER}/catalog-index:latest" > /dev/null 2>&1 && echo "  READ: OK" || echo "  READ: FAIL"
 
       - name: Login with GITHUB_TOKEN
-        if: inputs.step == 'push-and-index'
+        if: inputs.step == 'index-only'
+        env:
+          GH_ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          umask 077
           mkdir -p ~/.docker
-          AUTH=$(printf '%s' "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" | base64 -w 0)
+          install -m 0600 /dev/null ~/.docker/config.json
+          AUTH="$(printf '%s' "${GH_ACTOR}:${TOKEN}" | base64 -w 0)"
+          echo "::add-mask::${AUTH}"
           printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "${AUTH}" > ~/.docker/config.json
 
-      - name: Refresh catalog index (CATALOG_PUSH_TOKEN)
-        if: inputs.step == 'index-only' || inputs.step == 'push-and-index'
+      - name: Refresh catalog index (GITHUB_TOKEN)
+        if: inputs.step == 'index-only'
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
-          mkdir -p ~/.docker
-          AUTH=$(printf '%s' "${{ github.actor }}:${{ secrets.CATALOG_PUSH_TOKEN }}" | base64 -w 0)
-          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "${AUTH}" > ~/.docker/config.json
+          set -euo pipefail
           scafctl catalog index push \
-            --catalog "oci://ghcr.io/${{ github.repository_owner }}" \
+            --catalog "oci://ghcr.io/${REPO_OWNER}" \
             --debug
