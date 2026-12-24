@@ -96,6 +96,30 @@ func (p *Provider) executeUpdateIssue(ctx context.Context, client *httpc.Client,
 		return nil, requiredInputError("update_issue", "number", inputs, "")
 	}
 
+	rawState, err := extractOptionalTrimmedString(inputs, "update_issue", "state")
+	if err != nil {
+		return nil, err
+	}
+	var mappedState string
+	if rawState != "" {
+		mappedState, err = mapIssueStateForMutation(rawState)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	rawStateReason, err := extractOptionalTrimmedString(inputs, "update_issue", "state_reason")
+	if err != nil {
+		return nil, err
+	}
+	var mappedReason string
+	if rawStateReason != "" {
+		mappedReason, err = mapIssueStateReason(rawStateReason)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Resolve issue node ID
 	issueID, err := p.resolveIssueID(ctx, client, apiBase, owner, repo, num)
 	if err != nil {
@@ -111,14 +135,10 @@ func (p *Provider) executeUpdateIssue(ctx context.Context, client *httpc.Client,
 	if body := getStringInput(inputs, "body"); body != "" {
 		mutInput["body"] = body
 	}
-	if state := getStringInput(inputs, "state"); state != "" {
-		mutInput["state"] = mapIssueStateForMutation(state)
+	if mappedState != "" {
+		mutInput["state"] = mappedState
 	}
-	if stateReason := getStringInput(inputs, "state_reason"); stateReason != "" {
-		mappedReason, err := mapIssueStateReason(stateReason)
-		if err != nil {
-			return nil, err
-		}
+	if mappedReason != "" {
 		mutInput["stateReason"] = mappedReason
 	}
 
@@ -380,16 +400,27 @@ func (p *Provider) resolveRefID(ctx context.Context, client *httpc.Client, apiBa
 	return id, nil
 }
 
-// mapIssueStateForMutation converts user state to GraphQL IssueState enum for mutations.
-func mapIssueStateForMutation(state string) string {
-	switch state {
-	case "open", "OPEN":
-		return "OPEN"
-	case "closed", "CLOSED":
-		return "CLOSED"
+// mapMutationState validates a target state for issue or pull request update mutations
+// and returns the GraphQL OPEN or CLOSED enum value.
+func mapMutationState(operation, state string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "open":
+		return "OPEN", nil
+	case "closed":
+		return "CLOSED", nil
+	case "merged":
+		if operation == "update_pull_request" {
+			return "", fmt.Errorf("%s: invalid 'state' %q: 'merged' is only valid for list_pull_requests; use merge_pull_request to merge a pull request (must be one of open, closed)", operation, state)
+		}
+		return "", fmt.Errorf("%s: invalid 'state' %q: 'merged' is only valid for list_pull_requests (must be one of open, closed)", operation, state)
 	default:
-		return state
+		return "", fmt.Errorf("%s: invalid 'state' %q: must be one of open, closed", operation, state)
 	}
+}
+
+// mapIssueStateForMutation converts user state to GraphQL IssueState enum for mutations.
+func mapIssueStateForMutation(state string) (string, error) {
+	return mapMutationState("update_issue", state)
 }
 
 // mapIssueStateReason converts user-friendly state reason to GraphQL IssueClosedStateReason enum.

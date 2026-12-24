@@ -15,23 +15,32 @@ func TestMapIssueStateForMutation_Coverage(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name     string
-		input    string
-		expected string
+		name      string
+		input     string
+		expected  string
+		wantError bool
 	}{
-		{"lowercase open", "open", "OPEN"},
-		{"uppercase OPEN", "OPEN", "OPEN"},
-		{"lowercase closed", "closed", "CLOSED"},
-		{"uppercase CLOSED", "CLOSED", "CLOSED"},
-		{"passthrough unknown", "pending", "pending"},
-		{"empty string", "", ""},
+		{"lowercase open", "open", "OPEN", false},
+		{"uppercase OPEN", "OPEN", "OPEN", false},
+		{"lowercase closed", "closed", "CLOSED", false},
+		{"uppercase CLOSED", "CLOSED", "CLOSED", false},
+		{"lowercase merged rejected", "merged", "", true},
+		{"uppercase MERGED rejected", "MERGED", "", true},
+		{"all rejected", "all", "", true},
+		{"unknown rejected", "pending", "", true},
+		{"empty string rejected", "", "", true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := mapIssueStateForMutation(tt.input)
-			assert.Equal(t, tt.expected, result)
+			result, err := mapIssueStateForMutation(tt.input)
+			if tt.wantError {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tt.expected, result)
+			}
 		})
 	}
 }
@@ -93,7 +102,7 @@ func BenchmarkMapIssueStateForMutation(b *testing.B) {
 	b.ResetTimer()
 	idx := 0
 	for b.Loop() {
-		mapIssueStateForMutation(states[idx%len(states)])
+		_, _ = mapIssueStateForMutation(states[idx%len(states)])
 		idx++
 	}
 }

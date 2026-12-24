@@ -111,7 +111,7 @@ resolvers:
             operation: list_pull_requests
             owner: my-org
             repo: my-repo
-            state: open
+            state: open # open | closed (unmerged) | merged | all
             head: feat/add-config
             base: main
   triaged-bugs:

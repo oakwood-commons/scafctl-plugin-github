@@ -8,18 +8,55 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/oakwood-commons/httpc"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
 )
 
+// mapMilestoneListState validates and normalizes the state query parameter for list_milestones.
+// GitHub REST expects lowercase open, closed, or all (defaulting to open).
+func mapMilestoneListState(state string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "open":
+		return "open", nil
+	case "closed":
+		return "closed", nil
+	case "all":
+		return "all", nil
+	case "merged":
+		return "", fmt.Errorf("list_milestones: invalid 'state' %q: 'merged' is only valid for list_pull_requests (must be one of open, closed, all)", state)
+	default:
+		return "", fmt.Errorf("list_milestones: invalid 'state' %q: must be one of open, closed, all", state)
+	}
+}
+
+// mapMilestoneMutationState validates and normalizes a target state for create_milestone
+// and update_milestone (GitHub REST expects lowercase open or closed).
+func mapMilestoneMutationState(operation, state string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "open":
+		return "open", nil
+	case "closed":
+		return "closed", nil
+	case "merged":
+		return "", fmt.Errorf("%s: invalid 'state' %q: 'merged' is only valid for list_pull_requests (must be one of open, closed)", operation, state)
+	default:
+		return "", fmt.Errorf("%s: invalid 'state' %q: must be one of open, closed", operation, state)
+	}
+}
+
 // ─── List Milestones ─────────────────────────────────────────────────────────
 
 func (p *Provider) executeListMilestones(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
 	perPage := getPerPage(inputs)
-	state := getStringInput(inputs, "state")
-	if state == "" {
-		state = "open"
+	rawState, err := extractOptionalTrimmedString(inputs, "list_milestones", "state")
+	if err != nil {
+		return nil, err
+	}
+	state, err := mapMilestoneListState(rawState)
+	if err != nil {
+		return nil, err
 	}
 	restURL := fmt.Sprintf("%s/repos/%s/%s/milestones?state=%s&per_page=%d", apiBase, owner, repo, url.QueryEscape(state), perPage)
 	result, err := p.doRESTRequest(ctx, client, http.MethodGet, restURL, nil)
@@ -43,7 +80,15 @@ func (p *Provider) executeCreateMilestone(ctx context.Context, client *httpc.Cli
 	if desc := getStringInput(inputs, "description"); desc != "" {
 		reqBody["description"] = desc
 	}
-	if state := getStringInput(inputs, "state"); state != "" {
+	rawState, err := extractOptionalTrimmedString(inputs, "create_milestone", "state")
+	if err != nil {
+		return nil, err
+	}
+	if rawState != "" {
+		state, stateErr := mapMilestoneMutationState("create_milestone", rawState)
+		if stateErr != nil {
+			return nil, stateErr
+		}
 		reqBody["state"] = state
 	}
 	if dueOn := getStringInput(inputs, "due_on"); dueOn != "" {
@@ -73,7 +118,15 @@ func (p *Provider) executeUpdateMilestone(ctx context.Context, client *httpc.Cli
 	if desc := getStringInput(inputs, "description"); desc != "" {
 		reqBody["description"] = desc
 	}
-	if state := getStringInput(inputs, "state"); state != "" {
+	rawState, err := extractOptionalTrimmedString(inputs, "update_milestone", "state")
+	if err != nil {
+		return nil, err
+	}
+	if rawState != "" {
+		state, stateErr := mapMilestoneMutationState("update_milestone", rawState)
+		if stateErr != nil {
+			return nil, stateErr
+		}
 		reqBody["state"] = state
 	}
 	if dueOn := getStringInput(inputs, "due_on"); dueOn != "" {
