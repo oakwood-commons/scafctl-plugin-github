@@ -92,6 +92,18 @@ func (p *Provider) executeUpdatePullRequest(ctx context.Context, client *httpc.C
 		draftPtr = &d
 	}
 
+	rawState, err := extractOptionalTrimmedString(inputs, "update_pull_request", "state")
+	if err != nil {
+		return nil, err
+	}
+	var mappedState string
+	if rawState != "" {
+		mappedState, err = mapMutationState("update_pull_request", rawState)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	prQuery := `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -139,6 +151,10 @@ func (p *Provider) executeUpdatePullRequest(ctx context.Context, client *httpc.C
 	}
 	if base := getStringInput(inputs, "base"); base != "" {
 		mutInput["baseRefName"] = base
+		hasFieldUpdate = true
+	}
+	if mappedState != "" {
+		mutInput["state"] = mappedState
 		hasFieldUpdate = true
 	}
 

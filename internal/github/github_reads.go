@@ -202,7 +202,14 @@ func (p *Provider) executeGetLatestRelease(ctx context.Context, client *httpc.Cl
 
 func (p *Provider) executeListPullRequests(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
 	perPage := getPerPage(inputs)
-	state := mapPRState(getStringInput(inputs, "state"))
+	rawState, err := extractOptionalTrimmedString(inputs, "list_pull_requests", "state")
+	if err != nil {
+		return nil, err
+	}
+	state, err := mapPRState(rawState)
+	if err != nil {
+		return nil, err
+	}
 
 	head, err := extractOptionalTrimmedString(inputs, "list_pull_requests", "head")
 	if err != nil {
@@ -463,7 +470,14 @@ func (p *Provider) executeGetPullRequest(ctx context.Context, client *httpc.Clie
 
 func (p *Provider) executeListIssues(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
 	perPage := getPerPage(inputs)
-	state := mapIssueState(getStringInput(inputs, "state"))
+	rawState, err := extractOptionalTrimmedString(inputs, "list_issues", "state")
+	if err != nil {
+		return nil, err
+	}
+	state, err := mapIssueState(rawState)
+	if err != nil {
+		return nil, err
+	}
 
 	sortStr, err := extractOptionalTrimmedString(inputs, "list_issues", "sort")
 	if err != nil {
@@ -805,32 +819,36 @@ func (p *Provider) executeListPRComments(ctx context.Context, client *httpc.Clie
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 // mapPRState converts user-friendly state strings to GitHub GraphQL PullRequestState enums.
-func mapPRState(state string) []string {
-	switch strings.ToLower(state) {
-	case "open":
-		return []string{"OPEN"}
+// Empty string defaults to OPEN; "all" returns nil (no filter).
+func mapPRState(state string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "open":
+		return []string{"OPEN"}, nil
 	case "closed":
-		return []string{"CLOSED"}
+		return []string{"CLOSED"}, nil
 	case "merged":
-		return []string{"MERGED"}
-	case "all", "":
-		return nil // no filter
+		return []string{"MERGED"}, nil
+	case "all":
+		return nil, nil
 	default:
-		return []string{strings.ToUpper(state)}
+		return nil, fmt.Errorf("list_pull_requests: invalid 'state' %q: must be one of open, closed, merged, all", state)
 	}
 }
 
 // mapIssueState converts user-friendly state strings to GitHub GraphQL IssueState enums.
-func mapIssueState(state string) []string {
-	switch strings.ToLower(state) {
-	case "open":
-		return []string{"OPEN"}
+// Empty string defaults to OPEN; "all" returns nil (no filter).
+func mapIssueState(state string) ([]string, error) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "open":
+		return []string{"OPEN"}, nil
 	case "closed":
-		return []string{"CLOSED"}
-	case "all", "":
-		return nil
+		return []string{"CLOSED"}, nil
+	case "all":
+		return nil, nil
+	case "merged":
+		return nil, fmt.Errorf("list_issues: invalid 'state' %q: 'merged' is only valid for list_pull_requests (must be one of open, closed, all)", state)
 	default:
-		return []string{strings.ToUpper(state)}
+		return nil, fmt.Errorf("list_issues: invalid 'state' %q: must be one of open, closed, all", state)
 	}
 }
 

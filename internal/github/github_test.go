@@ -1584,18 +1584,75 @@ func TestGetIntInput(t *testing.T) {
 }
 
 func TestMapPRState(t *testing.T) {
-	assert.Equal(t, []string{"OPEN"}, mapPRState("open"))
-	assert.Equal(t, []string{"CLOSED"}, mapPRState("closed"))
-	assert.Equal(t, []string{"MERGED"}, mapPRState("merged"))
-	assert.Nil(t, mapPRState("all"))
-	assert.Nil(t, mapPRState(""))
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		want    []string
+		wantErr string
+	}{
+		{name: "lowercase open", input: "open", want: []string{"OPEN"}},
+		{name: "uppercase OPEN", input: "OPEN", want: []string{"OPEN"}},
+		{name: "lowercase closed", input: "closed", want: []string{"CLOSED"}},
+		{name: "uppercase CLOSED", input: "CLOSED", want: []string{"CLOSED"}},
+		{name: "lowercase merged", input: "merged", want: []string{"MERGED"}},
+		{name: "uppercase MERGED", input: "MERGED", want: []string{"MERGED"}},
+		{name: "lowercase all", input: "all", want: nil},
+		{name: "uppercase ALL", input: "ALL", want: nil},
+		{name: "empty string defaults to OPEN", input: "", want: []string{"OPEN"}},
+		{name: "invalid state", input: "draft", wantErr: "list_pull_requests: invalid 'state'"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mapPRState(tc.input)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestMapIssueState(t *testing.T) {
-	assert.Equal(t, []string{"OPEN"}, mapIssueState("open"))
-	assert.Equal(t, []string{"CLOSED"}, mapIssueState("closed"))
-	assert.Nil(t, mapIssueState("all"))
-	assert.Nil(t, mapIssueState(""))
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		input   string
+		want    []string
+		wantErr string
+	}{
+		{name: "lowercase open", input: "open", want: []string{"OPEN"}},
+		{name: "uppercase OPEN", input: "OPEN", want: []string{"OPEN"}},
+		{name: "lowercase closed", input: "closed", want: []string{"CLOSED"}},
+		{name: "uppercase CLOSED", input: "CLOSED", want: []string{"CLOSED"}},
+		{name: "lowercase all", input: "all", want: nil},
+		{name: "uppercase ALL", input: "ALL", want: nil},
+		{name: "empty string defaults to OPEN", input: "", want: []string{"OPEN"}},
+		{name: "lowercase merged rejected", input: "merged", wantErr: "'merged' is only valid for list_pull_requests"},
+		{name: "uppercase MERGED rejected", input: "MERGED", wantErr: "'merged' is only valid for list_pull_requests"},
+		{name: "unknown state rejected", input: "draft", wantErr: "list_issues: invalid 'state'"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := mapIssueState(tc.input)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestGraphqlEndpoint(t *testing.T) {
@@ -1625,11 +1682,569 @@ func TestGraphQLError(t *testing.T) {
 }
 
 func TestMapIssueStateForMutation(t *testing.T) {
-	assert.Equal(t, "OPEN", mapIssueStateForMutation("open"))
-	assert.Equal(t, "OPEN", mapIssueStateForMutation("OPEN"))
-	assert.Equal(t, "CLOSED", mapIssueStateForMutation("closed"))
-	assert.Equal(t, "CLOSED", mapIssueStateForMutation("CLOSED"))
-	assert.Equal(t, "OTHER", mapIssueStateForMutation("OTHER"))
+	t.Parallel()
+
+	got, err := mapIssueStateForMutation("open")
+	require.NoError(t, err)
+	assert.Equal(t, "OPEN", got)
+
+	got, err = mapIssueStateForMutation("OPEN")
+	require.NoError(t, err)
+	assert.Equal(t, "OPEN", got)
+
+	got, err = mapIssueStateForMutation("closed")
+	require.NoError(t, err)
+	assert.Equal(t, "CLOSED", got)
+
+	got, err = mapIssueStateForMutation("CLOSED")
+	require.NoError(t, err)
+	assert.Equal(t, "CLOSED", got)
+
+	_, err = mapIssueStateForMutation("OTHER")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "update_issue: invalid 'state'")
+
+	_, err = mapIssueStateForMutation("merged")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "'merged' is only valid for list_pull_requests")
+}
+
+func TestStateSchemaEnumAndOperationGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("schema accepts symmetric lowercase and uppercase state enums and documents closed vs merged", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		schema := p.Descriptor().Schema
+		sv := sdkprovider.NewSchemaValidator()
+
+		stateProp, ok := schema.Properties["state"]
+		require.True(t, ok)
+		assert.Nil(t, stateProp.Default, "shared state property must not declare a schema default so update mutations leave omitted state unchanged")
+		assert.Contains(t, stateProp.Description, "list_pull_requests")
+		assert.Contains(t, stateProp.Description, "closed")
+		assert.Contains(t, stateProp.Description, "merged")
+
+		validEnums := []string{"open", "closed", "merged", "all", "OPEN", "CLOSED", "MERGED", "ALL"}
+		for _, val := range validEnums {
+			err := sv.ValidateInputs(map[string]any{
+				"operation": "list_pull_requests",
+				"owner":     "octocat",
+				"repo":      "hello-world",
+				"state":     val,
+			}, schema)
+			assert.NoError(t, err, "state=%q should pass schema validation", val)
+		}
+
+		for _, invalidVal := range []string{"draft", "pending", ""} {
+			err := sv.ValidateInputs(map[string]any{
+				"operation": "list_pull_requests",
+				"owner":     "octocat",
+				"repo":      "hello-world",
+				"state":     invalidVal,
+			}, schema)
+			assert.Error(t, err, "state=%q should fail schema validation", invalidVal)
+		}
+	})
+
+	t.Run("list_pull_requests handles lowercase merged and uppercase ALL identically", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name       string
+			state      string
+			wantStates any
+		}{
+			{name: "lowercase merged", state: "merged", wantStates: []any{"MERGED"}},
+			{name: "uppercase MERGED", state: "MERGED", wantStates: []any{"MERGED"}},
+			{name: "lowercase closed", state: "closed", wantStates: []any{"CLOSED"}},
+			{name: "lowercase all", state: "all", wantStates: nil},
+			{name: "uppercase ALL", state: "ALL", wantStates: nil},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				p, baseURL := testProvider(t, graphqlHandler(t,
+					func(_ string, vars map[string]any) {
+						if tc.wantStates == nil {
+							_, hasStates := vars["states"]
+							assert.False(t, hasStates)
+						} else {
+							assert.Equal(t, tc.wantStates, vars["states"])
+						}
+					},
+					map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequests": map[string]any{
+									"nodes": []any{
+										map[string]any{"number": float64(7), "title": "Merged PR", "state": "MERGED"},
+									},
+								},
+							},
+						},
+					},
+				))
+
+				out, err := p.execute(context.Background(), map[string]any{
+					"operation": "list_pull_requests",
+					"owner":     "octocat",
+					"repo":      "hello-world",
+					"state":     tc.state,
+					"api_base":  baseURL,
+				})
+				require.NoError(t, err)
+				prs := out.Data.(map[string]any)["result"].([]any)
+				require.Len(t, prs, 1)
+			})
+		}
+	})
+
+	t.Run("invalid operation-specific state values fail before making network calls", func(t *testing.T) {
+		t.Parallel()
+
+		var networkCalls atomic.Int32
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+			networkCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+
+		cases := []struct {
+			name    string
+			dryRun  bool
+			inputs  map[string]any
+			wantErr string
+		}{
+			{
+				name:    "list_issues rejects lowercase merged",
+				inputs:  map[string]any{"operation": "list_issues", "owner": "o", "repo": "r", "state": "merged", "milestone": "v1.0"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "list_issues rejects uppercase MERGED",
+				inputs:  map[string]any{"operation": "list_issues", "owner": "o", "repo": "r", "state": "MERGED"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "list_issues rejects non-string state",
+				inputs:  map[string]any{"operation": "list_issues", "owner": "o", "repo": "r", "state": 42},
+				wantErr: "list_issues: 'state' must be a string",
+			},
+			{
+				name:    "list_issues dry-run rejects merged",
+				dryRun:  true,
+				inputs:  map[string]any{"operation": "list_issues", "owner": "o", "repo": "r", "state": "merged"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "list_pull_requests rejects unknown state",
+				inputs:  map[string]any{"operation": "list_pull_requests", "owner": "o", "repo": "r", "state": "draft"},
+				wantErr: "list_pull_requests: invalid 'state'",
+			},
+			{
+				name:    "update_issue rejects merged before resolving issue ID",
+				inputs:  map[string]any{"operation": "update_issue", "owner": "o", "repo": "r", "number": 1, "state": "merged"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "update_issue rejects MERGED before resolving issue ID",
+				inputs:  map[string]any{"operation": "update_issue", "owner": "o", "repo": "r", "number": 1, "state": "MERGED"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "update_issue rejects all before resolving issue ID",
+				inputs:  map[string]any{"operation": "update_issue", "owner": "o", "repo": "r", "number": 1, "state": "all"},
+				wantErr: "update_issue: invalid 'state'",
+			},
+			{
+				name:    "update_issue rejects invalid state_reason before resolving issue ID",
+				inputs:  map[string]any{"operation": "update_issue", "owner": "o", "repo": "r", "number": 1, "state_reason": "bogus"},
+				wantErr: "invalid state_reason",
+			},
+			{
+				name:    "update_pull_request rejects merged before resolving PR",
+				inputs:  map[string]any{"operation": "update_pull_request", "owner": "o", "repo": "r", "number": 1, "state": "merged"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "update_pull_request rejects MERGED before resolving PR",
+				inputs:  map[string]any{"operation": "update_pull_request", "owner": "o", "repo": "r", "number": 1, "state": "MERGED"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "update_pull_request rejects ALL before resolving PR",
+				inputs:  map[string]any{"operation": "update_pull_request", "owner": "o", "repo": "r", "number": 1, "state": "ALL"},
+				wantErr: "update_pull_request: invalid 'state'",
+			},
+			{
+				name:    "list_milestones rejects merged",
+				inputs:  map[string]any{"operation": "list_milestones", "owner": "o", "repo": "r", "state": "merged"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "list_milestones rejects MERGED",
+				inputs:  map[string]any{"operation": "list_milestones", "owner": "o", "repo": "r", "state": "MERGED"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "list_milestones rejects unknown state",
+				inputs:  map[string]any{"operation": "list_milestones", "owner": "o", "repo": "r", "state": "draft"},
+				wantErr: "list_milestones: invalid 'state'",
+			},
+			{
+				name:    "create_milestone rejects merged",
+				inputs:  map[string]any{"operation": "create_milestone", "owner": "o", "repo": "r", "title": "v1.0", "state": "merged"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "create_milestone rejects all",
+				inputs:  map[string]any{"operation": "create_milestone", "owner": "o", "repo": "r", "title": "v1.0", "state": "all"},
+				wantErr: "create_milestone: invalid 'state'",
+			},
+			{
+				name:    "update_milestone rejects MERGED",
+				inputs:  map[string]any{"operation": "update_milestone", "owner": "o", "repo": "r", "milestone_number": 1, "state": "MERGED"},
+				wantErr: "'merged' is only valid for list_pull_requests",
+			},
+			{
+				name:    "update_milestone rejects ALL",
+				inputs:  map[string]any{"operation": "update_milestone", "owner": "o", "repo": "r", "milestone_number": 1, "state": "ALL"},
+				wantErr: "update_milestone: invalid 'state'",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := make(map[string]any, len(tc.inputs)+1)
+				for k, v := range tc.inputs {
+					in[k] = v
+				}
+				in["api_base"] = baseURL
+				ctx := context.Background()
+				if tc.dryRun {
+					ctx = sdkprovider.WithDryRun(ctx, true)
+				}
+				_, err := p.execute(ctx, in)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+
+		assert.Equal(t, int32(0), networkCalls.Load(), "invalid state inputs must fail before making any network requests")
+	})
+
+	t.Run("milestone and update_pull_request normalize valid case-insensitive states", func(t *testing.T) {
+		t.Parallel()
+
+		// Verify REST milestone state normalization (OPEN/CLOSED/ALL -> lowercase)
+		var milestoneQueryState string
+		var milestonePostState string
+		var milestonePatchState string
+		msProvider, msBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				milestoneQueryState = r.URL.Query().Get("state")
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			var body map[string]any
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			stateVal, _ := body["state"].(string)
+			if r.Method == http.MethodPost {
+				milestonePostState = stateVal
+				w.WriteHeader(http.StatusCreated)
+			} else {
+				milestonePatchState = stateVal
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": float64(1), "state": stateVal})
+		})
+
+		for _, listCase := range []struct {
+			in   string
+			want string
+		}{
+			{in: "OPEN", want: "open"},
+			{in: "CLOSED", want: "closed"},
+			{in: "ALL", want: "all"},
+		} {
+			_, err := msProvider.execute(context.Background(), map[string]any{
+				"operation": "list_milestones",
+				"owner":     "o",
+				"repo":      "r",
+				"state":     listCase.in,
+				"api_base":  msBaseURL,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, listCase.want, milestoneQueryState)
+		}
+
+		_, err := msProvider.execute(context.Background(), map[string]any{
+			"operation": "create_milestone",
+			"owner":     "o",
+			"repo":      "r",
+			"title":     "v1.0",
+			"state":     "OPEN",
+			"api_base":  msBaseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "open", milestonePostState)
+
+		_, err = msProvider.execute(context.Background(), map[string]any{
+			"operation":        "update_milestone",
+			"owner":            "o",
+			"repo":             "r",
+			"milestone_number": 1,
+			"state":            "CLOSED",
+			"api_base":         msBaseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "closed", milestonePatchState)
+
+		// Verify update_pull_request forwards valid OPEN/CLOSED state to UpdatePullRequestInput
+		var gotMutState any
+		prProvider, prBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			var req graphqlRequest
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(req.Query, "updatePullRequest") {
+				inMap, _ := req.Variables["input"].(map[string]any)
+				gotMutState = inMap["state"]
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"updatePullRequest": map[string]any{
+							"pullRequest": map[string]any{
+								"id":     "PR_kwDO1",
+								"number": float64(5),
+								"state":  "CLOSED",
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"id":      "PR_kwDO1",
+							"number":  float64(5),
+							"state":   "OPEN",
+							"isDraft": false,
+						},
+					},
+				},
+			})
+		})
+
+		_, err = prProvider.execute(context.Background(), map[string]any{
+			"operation": "update_pull_request",
+			"owner":     "o",
+			"repo":      "r",
+			"number":    5,
+			"state":     "closed",
+			"api_base":  prBaseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "CLOSED", gotMutState)
+	})
+
+	t.Run("host schema default resolution preserves omitted state across update and list operations", func(t *testing.T) {
+		t.Parallel()
+
+		resolveHostDefaults := func(t *testing.T, p *Provider, raw map[string]any) map[string]any {
+			t.Helper()
+			schema := p.Descriptor().Schema
+			resolved := make(map[string]any, len(raw))
+			for k, v := range raw {
+				resolved[k] = v
+			}
+			for propName, propSchema := range schema.Properties {
+				if _, provided := resolved[propName]; !provided && propSchema != nil && propSchema.Default != nil {
+					var defaultVal any
+					require.NoError(t, json.Unmarshal(propSchema.Default, &defaultVal))
+					resolved[propName] = defaultVal
+				}
+			}
+			require.NoError(t, sdkprovider.NewSchemaValidator().ValidateInputs(resolved, schema))
+			return resolved
+		}
+
+		// 1. update_pull_request with title/body only on a closed PR omits state in UpdatePullRequestInput.
+		var gotPRUpdateInput map[string]any
+		prProvider, prBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			var req graphqlRequest
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(req.Query, "updatePullRequest") {
+				gotPRUpdateInput, _ = req.Variables["input"].(map[string]any)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"updatePullRequest": map[string]any{
+							"pullRequest": map[string]any{
+								"id":     "PR_kwDO_closed",
+								"number": float64(8),
+								"title":  "Updated title",
+								"body":   "Updated body",
+								"state":  "CLOSED",
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"id":      "PR_kwDO_closed",
+							"number":  float64(8),
+							"state":   "CLOSED",
+							"isDraft": false,
+						},
+					},
+				},
+			})
+		})
+
+		prInputs := resolveHostDefaults(t, prProvider, map[string]any{
+			"operation": "update_pull_request",
+			"owner":     "o",
+			"repo":      "r",
+			"number":    8,
+			"title":     "Updated title",
+			"body":      "Updated body",
+			"api_base":  prBaseURL,
+		})
+		_, hasInjectedState := prInputs["state"]
+		assert.False(t, hasInjectedState, "host default resolution must not inject state")
+		_, err := prProvider.execute(context.Background(), prInputs)
+		require.NoError(t, err)
+		require.NotNil(t, gotPRUpdateInput)
+		_, hasMutState := gotPRUpdateInput["state"]
+		assert.False(t, hasMutState, "title/body-only update_pull_request must not send state")
+
+		// 2. update_issue with title only on a closed issue omits state in UpdateIssueInput.
+		var gotIssueUpdateInput map[string]any
+		issueProvider, issueBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			var req graphqlRequest
+			if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(req.Query, "updateIssue") {
+				gotIssueUpdateInput, _ = req.Variables["input"].(map[string]any)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"updateIssue": map[string]any{
+							"issue": map[string]any{
+								"id":     "I_kwDO_closed",
+								"number": float64(9),
+								"title":  "Updated issue title",
+								"state":  "CLOSED",
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issue": map[string]any{"id": "I_kwDO_closed"},
+					},
+				},
+			})
+		})
+
+		issueInputs := resolveHostDefaults(t, issueProvider, map[string]any{
+			"operation": "update_issue",
+			"owner":     "o",
+			"repo":      "r",
+			"number":    9,
+			"title":     "Updated issue title",
+			"api_base":  issueBaseURL,
+		})
+		_, err = issueProvider.execute(context.Background(), issueInputs)
+		require.NoError(t, err)
+		require.NotNil(t, gotIssueUpdateInput)
+		_, hasIssueMutState := gotIssueUpdateInput["state"]
+		assert.False(t, hasIssueMutState, "title-only update_issue must not send state")
+
+		// 3. update_milestone with title only omits state in PATCH body, while list operations default omitted state to open.
+		var gotMilestonePatch map[string]any
+		var gotMilestoneListState string
+		var gotPRListStates any
+		var gotIssueListStates any
+		listProvider, listBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.Method {
+			case http.MethodPatch:
+				_ = json.NewDecoder(r.Body).Decode(&gotMilestonePatch)
+				_ = json.NewEncoder(w).Encode(map[string]any{"number": float64(3), "state": "closed"})
+			case http.MethodGet:
+				gotMilestoneListState = r.URL.Query().Get("state")
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				var req graphqlRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				if strings.Contains(req.Query, "pullRequests(") {
+					gotPRListStates = req.Variables["states"]
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{"pullRequests": map[string]any{"nodes": []any{}}},
+						},
+					})
+					return
+				}
+				gotIssueListStates = req.Variables["states"]
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{"issues": map[string]any{"nodes": []any{}}},
+					},
+				})
+			}
+		})
+
+		msPatchInputs := resolveHostDefaults(t, listProvider, map[string]any{
+			"operation":        "update_milestone",
+			"owner":            "o",
+			"repo":             "r",
+			"milestone_number": 3,
+			"title":            "Updated milestone",
+			"api_base":         listBaseURL,
+		})
+		_, err = listProvider.execute(context.Background(), msPatchInputs)
+		require.NoError(t, err)
+		_, hasMSState := gotMilestonePatch["state"]
+		assert.False(t, hasMSState, "title-only update_milestone must not send state")
+
+		for _, op := range []string{"list_pull_requests", "list_issues", "list_milestones"} {
+			listInputs := resolveHostDefaults(t, listProvider, map[string]any{
+				"operation": op,
+				"owner":     "o",
+				"repo":      "r",
+				"api_base":  listBaseURL,
+			})
+			_, err = listProvider.execute(context.Background(), listInputs)
+			require.NoError(t, err)
+		}
+		assert.Equal(t, []any{"OPEN"}, gotPRListStates)
+		assert.Equal(t, []any{"OPEN"}, gotIssueListStates)
+		assert.Equal(t, "open", gotMilestoneListState)
+	})
 }
 
 func TestGetStringInputWithAliases(t *testing.T) {

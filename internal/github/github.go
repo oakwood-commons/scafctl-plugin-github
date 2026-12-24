@@ -486,6 +486,10 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 		}
 	}
 
+	if err := validateOperationState(operation, inputs); err != nil {
+		return nil, fmt.Errorf("%s: %w", ProviderName, err)
+	}
+
 	// Dry-run support: return mock data for write operations
 	if dryRun := sdkprovider.DryRunFromContext(ctx); dryRun {
 		return executeDryRun(operation)
@@ -728,6 +732,40 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 
 	lgr.V(1).Info("provider completed", "provider", ProviderName, "operation", operation)
 	return result, nil
+}
+
+// validateOperationState validates operation-specific 'state' values before dry-run
+// or network execution so unsupported states (such as 'merged' on non-PR operations)
+// fail fast.
+func validateOperationState(operation string, inputs map[string]any) error {
+	if _, hasState := inputs["state"]; !hasState {
+		return nil
+	}
+	rawState, err := extractOptionalTrimmedString(inputs, operation, "state")
+	if err != nil {
+		return err
+	}
+	switch operation {
+	case "list_pull_requests":
+		_, err = mapPRState(rawState)
+	case "list_issues":
+		_, err = mapIssueState(rawState)
+	case "list_milestones":
+		_, err = mapMilestoneListState(rawState)
+	case "update_issue":
+		if rawState != "" {
+			_, err = mapIssueStateForMutation(rawState)
+		}
+	case "update_pull_request":
+		if rawState != "" {
+			_, err = mapMutationState(operation, rawState)
+		}
+	case "create_milestone", "update_milestone":
+		if rawState != "" {
+			_, err = mapMilestoneMutationState(operation, rawState)
+		}
+	}
+	return err
 }
 
 // executeDryRun returns mock output without making API calls.
@@ -1069,9 +1107,8 @@ func buildInputSchema() *jsonschema.Schema {
 				sdkhelper.WithMinimum(1),
 				sdkhelper.WithExample(42),
 			),
-			"state": sdkhelper.StringProp("Filter by state for list operations",
-				sdkhelper.WithEnum("open", "closed", "all", "OPEN", "CLOSED", "MERGED"),
-				sdkhelper.WithDefault("open"),
+			"state": sdkhelper.StringProp("State filter or target state (case-insensitive; list operations default to 'open' when omitted, and update operations leave state unchanged when omitted). On list_pull_requests, 'closed' returns unmerged closed pull requests, 'merged' returns merged pull requests, and 'all' returns all states; 'merged' applies only to list_pull_requests.",
+				sdkhelper.WithEnum("open", "closed", "merged", "all", "OPEN", "CLOSED", "MERGED", "ALL"),
 			),
 			"per_page": sdkhelper.IntProp("Number of results per page (max 100; defaults to 30, or 100 for paginated review and timeline operations)",
 				sdkhelper.WithMinimum(1),
