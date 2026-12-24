@@ -208,18 +208,168 @@ func TestProvider_Execute_APICall_RejectsQueryStringInEndpoint(t *testing.T) {
 	assert.Contains(t, err.Error(), "query_params")
 }
 
+func TestPrepareAPICall(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		apiBase        string
+		inputs         map[string]any
+		wantEndpoint   string
+		wantMethod     string
+		wantRequestURL string
+		wantBody       any
+		wantErrSub     string
+	}{
+		{
+			name:           "defaults method to GET and omits body",
+			apiBase:        "https://api.github.com",
+			inputs:         map[string]any{"endpoint": "/repos/owner/repo/labels", "request_body": map[string]any{"ignored": true}},
+			wantEndpoint:   "/repos/owner/repo/labels",
+			wantMethod:     http.MethodGet,
+			wantRequestURL: "https://api.github.com/repos/owner/repo/labels",
+			wantBody:       nil,
+		},
+		{
+			name:    "encodes sorted query parameters",
+			apiBase: "https://api.github.com",
+			inputs: map[string]any{
+				"endpoint":     "/repos/owner/repo/labels",
+				"method":       http.MethodGet,
+				"query_params": map[string]any{"per_page": 50, "direction": "asc"},
+			},
+			wantEndpoint:   "/repos/owner/repo/labels",
+			wantMethod:     http.MethodGet,
+			wantRequestURL: "https://api.github.com/repos/owner/repo/labels?direction=asc&per_page=50",
+		},
+		{
+			name:    "retains request_body for mutating method",
+			apiBase: "https://api.github.com",
+			inputs: map[string]any{
+				"endpoint":     "/repos/owner/repo/labels",
+				"method":       http.MethodPost,
+				"request_body": map[string]any{"name": "bug"},
+			},
+			wantEndpoint:   "/repos/owner/repo/labels",
+			wantMethod:     http.MethodPost,
+			wantRequestURL: "https://api.github.com/repos/owner/repo/labels",
+			wantBody:       map[string]any{"name": "bug"},
+		},
+		{
+			name:    "ignores request_body for DELETE",
+			apiBase: "https://api.github.com",
+			inputs: map[string]any{
+				"endpoint":     "/repos/owner/repo/labels/bug",
+				"method":       http.MethodDelete,
+				"request_body": map[string]any{"ignored": true},
+			},
+			wantEndpoint:   "/repos/owner/repo/labels/bug",
+			wantMethod:     http.MethodDelete,
+			wantRequestURL: "https://api.github.com/repos/owner/repo/labels/bug",
+			wantBody:       nil,
+		},
+		{
+			name:       "rejects invalid percent-encoding",
+			apiBase:    "https://api.github.com",
+			inputs:     map[string]any{"endpoint": "/repos/%zz/labels"},
+			wantErrSub: "invalid endpoint encoding",
+		},
+		{
+			name:       "rejects path traversal",
+			apiBase:    "https://api.github.com",
+			inputs:     map[string]any{"endpoint": "/repos/%2e%2e/secret"},
+			wantErrSub: "path traversal",
+		},
+		{
+			name:       "rejects unsupported HTTP method",
+			apiBase:    "https://api.github.com",
+			inputs:     map[string]any{"endpoint": "/repos/owner/repo", "method": http.MethodTrace},
+			wantErrSub: "unsupported HTTP method",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := prepareAPICall(tt.apiBase, tt.inputs)
+			if tt.wantErrSub != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErrSub)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEndpoint, got.endpoint)
+			assert.Equal(t, tt.wantMethod, got.method)
+			assert.Equal(t, tt.wantRequestURL, got.requestURL)
+			assert.Equal(t, tt.wantBody, got.body)
+		})
+	}
+}
+
+func TestProvider_Execute_APICall_NilClient(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		inputs     map[string]any
+		wantErrSub string
+	}{
+		{
+			name: "valid GET returns uninitialized HTTP client error",
+			inputs: map[string]any{
+				"endpoint": "/repos/owner/repo/labels",
+				"method":   http.MethodGet,
+			},
+			wantErrSub: "api_call GET /repos/owner/repo/labels: HTTP client is not initialized",
+		},
+		{
+			name: "valid POST returns uninitialized HTTP client error",
+			inputs: map[string]any{
+				"endpoint":     "/repos/owner/repo/labels",
+				"method":       http.MethodPost,
+				"request_body": map[string]any{"name": "bug"},
+			},
+			wantErrSub: "api_call POST /repos/owner/repo/labels: HTTP client is not initialized",
+		},
+		{
+			name: "invalid endpoint fails validation before client check",
+			inputs: map[string]any{
+				"endpoint": "https://evil.example.com/steal",
+			},
+			wantErrSub: "relative path starting with /",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newProvider()
+			var out any
+			var err error
+			require.NotPanics(t, func() {
+				out, err = p.executeAPICall(t.Context(), nil, "https://api.github.com", tt.inputs)
+			})
+			assert.Nil(t, out)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErrSub)
+		})
+	}
+}
+
 // ─── Benchmarks ──────────────────────────────────────────────────────────────
 
 func BenchmarkAPICallValidation(b *testing.B) {
-	p := newProvider()
 	inputs := map[string]any{
 		"endpoint": "/repos/owner/repo/labels",
-		"method":   "GET",
+		"method":   http.MethodGet,
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		// Only tests validation path — will error on nil client but validates inputs first.
-		_, _ = p.executeAPICall(context.Background(), nil, "https://api.github.com", inputs)
+		if _, err := prepareAPICall("https://api.github.com", inputs); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
