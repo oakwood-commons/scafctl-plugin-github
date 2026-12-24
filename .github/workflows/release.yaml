@@ -16,3 +16,4 @@ jobs:
     with:
       plugin_name: github
       plugin_kind: provider
+      catalog_registry: oci://ghcr.io/${{ github.repository_owner }}
