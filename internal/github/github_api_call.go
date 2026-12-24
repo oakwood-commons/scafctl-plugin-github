@@ -24,36 +24,42 @@ var allowedAPIMethods = map[string]bool{
 	http.MethodDelete: true,
 }
 
-// executeAPICall performs an arbitrary authenticated GitHub REST API request.
-// The endpoint must be a relative path (e.g. "/repos/{owner}/{repo}/labels").
-// The full URL is constructed as api_base + endpoint, reusing the provider's
-// auth pipeline.
-func (p *Provider) executeAPICall(ctx context.Context, client *httpc.Client, apiBase string, inputs map[string]any) (*sdkprovider.Output, error) {
+// apiCallRequest holds validated parameters for an api_call REST request.
+type apiCallRequest struct {
+	endpoint   string
+	method     string
+	requestURL string
+	body       any
+}
+
+// prepareAPICall validates api_call inputs and builds the target REST request
+// parameters without performing network I/O.
+func prepareAPICall(apiBase string, inputs map[string]any) (apiCallRequest, error) {
 	endpoint := getStringInput(inputs, "endpoint")
 	if endpoint == "" {
-		return nil, requiredInputError("api_call", "endpoint", inputs, "must be a relative path starting with /")
+		return apiCallRequest{}, requiredInputError("api_call", "endpoint", inputs, "must be a relative path starting with /")
 	}
 
 	// Security: endpoint must be a relative path -- reject absolute URLs.
 	if !strings.HasPrefix(endpoint, "/") {
-		return nil, fmt.Errorf("api_call: endpoint must be a relative path starting with /, got %q", endpoint)
+		return apiCallRequest{}, fmt.Errorf("api_call: endpoint must be a relative path starting with /, got %q", endpoint)
 	}
 	if strings.Contains(endpoint, "://") {
-		return nil, fmt.Errorf("api_call: endpoint must be a relative path, not an absolute URL: %q", endpoint)
+		return apiCallRequest{}, fmt.Errorf("api_call: endpoint must be a relative path, not an absolute URL: %q", endpoint)
 	}
 	// Reject endpoints with query strings -- use query_params input instead.
 	if strings.Contains(endpoint, "?") {
-		return nil, fmt.Errorf("api_call: endpoint must not contain query string (?); use query_params input instead: %q", endpoint)
+		return apiCallRequest{}, fmt.Errorf("api_call: endpoint must not contain query string (?); use query_params input instead: %q", endpoint)
 	}
 	// Reject path traversal: decode percent-encoding, then check for '..' segments.
 	decodedPath, err := url.PathUnescape(endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("api_call: invalid endpoint encoding: %w", err)
+		return apiCallRequest{}, fmt.Errorf("api_call: invalid endpoint encoding: %w", err)
 	}
 	// Check each segment for ".." to catch traversal in any form.
 	for _, seg := range strings.Split(decodedPath, "/") {
 		if seg == ".." {
-			return nil, fmt.Errorf("api_call: endpoint must not contain path traversal (..): %q", endpoint)
+			return apiCallRequest{}, fmt.Errorf("api_call: endpoint must not contain path traversal (..): %q", endpoint)
 		}
 	}
 
@@ -62,7 +68,7 @@ func (p *Provider) executeAPICall(ctx context.Context, client *httpc.Client, api
 		method = http.MethodGet
 	}
 	if !allowedAPIMethods[method] {
-		return nil, fmt.Errorf("api_call: unsupported HTTP method %q — allowed: GET, POST, PUT, PATCH, DELETE", method)
+		return apiCallRequest{}, fmt.Errorf("api_call: unsupported HTTP method %q — allowed: GET, POST, PUT, PATCH, DELETE", method)
 	}
 
 	// Build query string from query_params if provided.
@@ -89,13 +95,31 @@ func (p *Provider) executeAPICall(ctx context.Context, client *httpc.Client, api
 		}
 	}
 
-	result, err := p.doRESTRequest(ctx, client, method, requestURL, body)
+	return apiCallRequest{
+		endpoint:   endpoint,
+		method:     method,
+		requestURL: requestURL,
+		body:       body,
+	}, nil
+}
+
+// executeAPICall performs an arbitrary authenticated GitHub REST API request.
+// The endpoint must be a relative path (e.g. "/repos/{owner}/{repo}/labels").
+// The full URL is constructed as api_base + endpoint, reusing the provider's
+// auth pipeline.
+func (p *Provider) executeAPICall(ctx context.Context, client *httpc.Client, apiBase string, inputs map[string]any) (*sdkprovider.Output, error) {
+	req, err := prepareAPICall(apiBase, inputs)
 	if err != nil {
-		return nil, fmt.Errorf("api_call %s %s: %w", method, endpoint, err)
+		return nil, err
+	}
+
+	result, err := p.doRESTRequest(ctx, client, req.method, req.requestURL, req.body)
+	if err != nil {
+		return nil, fmt.Errorf("api_call %s %s: %w", req.method, req.endpoint, err)
 	}
 
 	// For read methods return readOutput; for mutations return actionOutput.
-	if method == http.MethodGet {
+	if req.method == http.MethodGet {
 		return readOutput(result), nil
 	}
 	return actionOutput("api_call", result), nil
