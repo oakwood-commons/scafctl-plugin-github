@@ -259,6 +259,7 @@ func newProvider(opts ...Option) *Provider {
 				}),
 				sdkprovider.CapabilityState: sdkhelper.ObjectSchema([]string{"success"}, map[string]*jsonschema.Schema{
 					"success":    sdkhelper.BoolProp("Whether the state operation succeeded"),
+					"found":      sdkhelper.BoolProp("Whether the state file existed (for state_load)"),
 					"data":       sdkhelper.AnyProp("The state data (for state_load)"),
 					"commit_oid": sdkhelper.StringProp("The OID of the commit created by state_save or state_delete"),
 				}),
@@ -773,12 +774,7 @@ func executeDryRun(operation string) (*sdkprovider.Output, error) {
 	// State operations return state-shaped output.
 	switch operation {
 	case "state_load":
-		return &sdkprovider.Output{
-			Data: map[string]any{
-				"success": true,
-				"data":    map[string]any{},
-			},
-		}, nil
+		return stateOutput(true, false, map[string]any{}), nil
 	case "state_save", "state_delete":
 		return &sdkprovider.Output{
 			Data: map[string]any{

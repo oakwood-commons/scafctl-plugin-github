@@ -20,7 +20,8 @@ import (
 // ─── State Load ──────────────────────────────────────────────────────────────
 
 // executeStateLoad reads a JSON state file from a repository. If the file does
-// not exist, it returns an empty state (first-run scenario).
+// not exist, it returns found: false with an empty state map (first-run
+// scenario); when the file exists, it returns found: true with the parsed JSON.
 func (p *Provider) executeStateLoad(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
 	path := getStringInput(inputs, "path")
 	if path == "" {
@@ -35,7 +36,7 @@ func (p *Provider) executeStateLoad(ctx context.Context, client *httpc.Client, a
 	if err != nil {
 		if isFileNotFound(err) {
 			// First run -- no state file yet.
-			return stateOutput(true, map[string]any{}), nil
+			return stateOutput(true, false, map[string]any{}), nil
 		}
 		return nil, fmt.Errorf("state_load: read file: %w", err)
 	}
@@ -45,7 +46,7 @@ func (p *Provider) executeStateLoad(ctx context.Context, client *httpc.Client, a
 		return nil, fmt.Errorf("state_load: parse state JSON at %s: %w", path, err)
 	}
 
-	return stateOutput(true, data), nil
+	return stateOutput(true, true, data), nil
 }
 
 // ─── State Save ──────────────────────────────────────────────────────────────
@@ -376,9 +377,13 @@ func isOIDMismatch(err error) bool {
 	return false
 }
 
-// stateOutput builds the standard state operation output.
-func stateOutput(success bool, data any) *sdkprovider.Output {
-	out := map[string]any{"success": success}
+// stateOutput builds the output for state_load, reporting whether the state
+// file existed alongside the decoded state data.
+func stateOutput(success, found bool, data any) *sdkprovider.Output {
+	out := map[string]any{
+		"success": success,
+		"found":   found,
+	}
 	if data != nil {
 		out["data"] = data
 	}

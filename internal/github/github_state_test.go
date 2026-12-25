@@ -60,6 +60,7 @@ func TestProvider_Execute_StateLoad_FileExists(t *testing.T) {
 	require.NotNil(t, output)
 	result := output.Data.(map[string]any)
 	assert.Equal(t, true, result["success"])
+	assert.Equal(t, true, result["found"])
 	data := result["data"].(map[string]any)
 	assert.Equal(t, "my-app", data["app_name"])
 	assert.Equal(t, "1.0.0", data["version"])
@@ -92,6 +93,7 @@ func TestProvider_Execute_StateLoad_FileNotFound(t *testing.T) {
 	require.NotNil(t, output)
 	result := output.Data.(map[string]any)
 	assert.Equal(t, true, result["success"])
+	assert.Equal(t, false, result["found"])
 	data := result["data"].(map[string]any)
 	assert.Empty(t, data, "should return empty state for missing file")
 }
@@ -114,6 +116,7 @@ func TestProvider_Execute_StateLoad_DryRun(t *testing.T) {
 	require.NotNil(t, output)
 	result := output.Data.(map[string]any)
 	assert.Equal(t, true, result["success"])
+	assert.Equal(t, false, result["found"])
 	assert.NotNil(t, result["data"])
 }
 
@@ -1216,9 +1219,24 @@ func TestProvider_Execute_StateLoad_NonObjectJSON(t *testing.T) {
 	require.NotNil(t, output)
 	result := output.Data.(map[string]any)
 	assert.Equal(t, true, result["success"])
+	assert.Equal(t, true, result["found"])
 	data, ok := result["data"].([]any)
 	require.True(t, ok, "data should be an array")
 	assert.Len(t, data, 3)
+}
+
+func TestProvider_StateCapabilityOutputSchema(t *testing.T) {
+	t.Parallel()
+
+	desc := newProvider().Descriptor()
+	stateSchema, ok := desc.OutputSchemas[sdkprovider.CapabilityState]
+	require.True(t, ok, "CapabilityState output schema must exist")
+	require.NotNil(t, stateSchema)
+
+	foundProp, ok := stateSchema.Properties["found"]
+	require.True(t, ok, "CapabilityState output schema must declare optional 'found' property")
+	assert.Equal(t, "boolean", foundProp.Type)
+	assert.NotContains(t, stateSchema.Required, "found", "'found' must remain optional so state_save and state_delete stay valid")
 }
 
 func TestProvider_GetFileContentRaw_NonTextBlob(t *testing.T) {
