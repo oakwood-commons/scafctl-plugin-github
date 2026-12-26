@@ -91,35 +91,65 @@ func (p *Provider) createPullRequest(ctx context.Context, client *httpc.Client, 
 // findOpenPullRequest returns the open pull request (number and url) from this
 // repository's head branch to base, or nil when there is none. The headRefName
 // filter matches on the branch name alone, so pull requests from forks whose
-// branch happens to share that name come back too; they are skipped, otherwise
-// a stranger's pull request could be mistaken for ours.
+// branch happens to share that name come back too; they are skipped across all
+// result pages so a same-repository pull request is never mistaken for or hidden
+// behind fork pull requests.
 func (p *Provider) findOpenPullRequest(ctx context.Context, client *httpc.Client, apiBase, owner, repo, head, base string) (map[string]any, error) {
-	query := `query($owner: String!, $name: String!, $head: String!, $base: String!) {
+	query := `query($owner: String!, $name: String!, $head: String!, $base: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(headRefName: $head, baseRefName: $base, states: [OPEN], first: 20) {
+    pullRequests(headRefName: $head, baseRefName: $base, states: [OPEN], first: 20, after: $after) {
       nodes { number url isCrossRepository }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }`
-	vars := map[string]any{"owner": owner, "name": repo, "head": head, "base": base}
-	data, err := graphqlDo(ctx, client, apiBase, query, vars)
-	if err != nil {
-		return nil, err
-	}
+	var after string
 
-	nodes, err := extractNodes(data, "repository.pullRequests")
-	if err != nil {
-		return nil, err
-	}
-	for _, node := range nodes {
-		pr, ok := node.(map[string]any)
+	for page := 0; page < maxGraphQLPaginationPages; page++ {
+		vars := map[string]any{"owner": owner, "name": repo, "head": head, "base": base}
+		if after != "" {
+			vars["after"] = after
+		}
+		data, err := graphqlDo(ctx, client, apiBase, query, vars)
+		if err != nil {
+			return nil, err
+		}
+
+		conn, err := extractNodeMap(data, "repository.pullRequests")
+		if err != nil {
+			return nil, err
+		}
+		rawNodes, ok := conn["nodes"]
 		if !ok {
-			return nil, fmt.Errorf("unexpected pull request node format")
+			return nil, fmt.Errorf("key %q has no 'nodes' field", "repository.pullRequests")
 		}
-		if cross, _ := pr["isCrossRepository"].(bool); cross {
-			continue
+		nodes, ok := rawNodes.([]any)
+		if !ok {
+			return nil, fmt.Errorf("'nodes' at %q is not an array", "repository.pullRequests")
 		}
-		return pr, nil
+
+		for _, node := range nodes {
+			pr, ok := node.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("unexpected pull request node format")
+			}
+			if cross, _ := pr["isCrossRepository"].(bool); cross {
+				continue
+			}
+			return pr, nil
+		}
+
+		hasNext, endCursor := extractPageInfo(conn)
+		if !hasNext {
+			break
+		}
+		if endCursor == "" {
+			return nil, fmt.Errorf("find open pull request pagination: hasNextPage is true with empty endCursor")
+		}
+		if page == maxGraphQLPaginationPages-1 {
+			return nil, fmt.Errorf("find open pull request: exceeded pagination safety limit (%d pages)", maxGraphQLPaginationPages)
+		}
+		after = endCursor
 	}
 	return nil, nil
 }

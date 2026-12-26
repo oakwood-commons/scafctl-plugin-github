@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/oakwood-commons/httpc"
@@ -109,6 +110,12 @@ func (p *Provider) executeStateSave(ctx context.Context, client *httpc.Client, a
 		return nil, fmt.Errorf("state_save: get branch HEAD: %w", err)
 	}
 
+	if pr != nil {
+		if err := p.verifyPullRequestBaseBranch(ctx, client, apiBase, owner, repo, pr.base); err != nil {
+			return nil, err
+		}
+	}
+
 	return p.commitStateFile(ctx, client, apiBase, owner, repo, path, branch, message, headOID, stateJSON, pr)
 }
 
@@ -134,6 +141,19 @@ func (p *Provider) resolveStatePullRequest(ctx context.Context, client *httpc.Cl
 		return nil, fmt.Errorf("state_save: 'pull_request' must be an object, got %T", raw)
 	}
 
+	var unknown []string
+	for k := range prInput {
+		switch k {
+		case "title", "body", "base", "draft":
+		default:
+			unknown = append(unknown, k)
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return nil, fmt.Errorf("state_save: unknown pull_request field %q (allowed: title, body, base, draft)", unknown[0])
+	}
+
 	title := getStringInput(prInput, "title")
 	if strings.TrimSpace(title) == "" {
 		return nil, requiredInputError("state_save", "pull_request.title", inputs, "")
@@ -142,8 +162,9 @@ func (p *Provider) resolveStatePullRequest(ctx context.Context, client *httpc.Cl
 	base := getStringInput(prInput, "base")
 	if base == "" {
 		// base_ref may be a tag or commit SHA because it only seeds the branch,
-		// but a pull request needs a branch. A SHA is recognizable up front; a
-		// tag is not without an API call, so that case is left to the README.
+		// whereas a pull request requires a branch. Reject a full commit SHA
+		// immediately without an API call; verifyPullRequestBaseBranch checks
+		// that refs/heads/<base> exists before any branch creation or commit.
 		if isFullCommitSHA(baseRef) {
 			return nil, fmt.Errorf("state_save: base_ref %q is a commit SHA, which cannot be the pull request base -- set pull_request.base to a branch", baseRef)
 		}
@@ -167,9 +188,24 @@ func (p *Provider) resolveStatePullRequest(ctx context.Context, client *httpc.Cl
 	return pr, nil
 }
 
+// verifyPullRequestBaseBranch confirms that base exists under refs/heads/ on
+// owner/repo before state_save creates a branch or commits, so a mistyped
+// pull_request.base or tag-only base_ref fails without side effects.
+func (p *Provider) verifyPullRequestBaseBranch(ctx context.Context, client *httpc.Client, apiBase, owner, repo, base string) error {
+	if _, err := p.getHeadOID(ctx, client, apiBase, owner, repo, base); err != nil {
+		if isBranchNotFound(err) {
+			return fmt.Errorf("state_save: pull request base branch %q not found under refs/heads/ on %s/%s -- set pull_request.base to an existing branch", base, owner, repo)
+		}
+		return fmt.Errorf("state_save: verify pull request base branch %q: %w", base, err)
+	}
+	return nil
+}
+
 // ensureStatePullRequest returns the open pull request from branch to pr.base,
-// opening one when none exists. The result is the state_save "pull_request"
-// output: {number, url, created}.
+// opening one when none exists. If creating the pull request fails (for
+// example due to a concurrent save opening it first), it performs one lookup
+// and returns the open same-repository pull request with created=false if found.
+// The result is the state_save "pull_request" output: {number, url, created}.
 func (p *Provider) ensureStatePullRequest(ctx context.Context, client *httpc.Client, apiBase, owner, repo, branch string, pr *statePullRequest) (map[string]any, error) {
 	existing, err := p.findOpenPullRequest(ctx, client, apiBase, owner, repo, branch, pr.base)
 	if err != nil {
@@ -179,9 +215,12 @@ func (p *Provider) ensureStatePullRequest(ctx context.Context, client *httpc.Cli
 		return statePullRequestOutput(existing, false), nil
 	}
 
-	created, err := p.createPullRequest(ctx, client, apiBase, owner, repo, pr.title, branch, pr.base, pr.body, pr.draft)
-	if err != nil {
-		return nil, err
+	created, createErr := p.createPullRequest(ctx, client, apiBase, owner, repo, pr.title, branch, pr.base, pr.body, pr.draft)
+	if createErr != nil {
+		if raced, lookupErr := p.findOpenPullRequest(ctx, client, apiBase, owner, repo, branch, pr.base); lookupErr == nil && raced != nil {
+			return statePullRequestOutput(raced, false), nil
+		}
+		return nil, createErr
 	}
 	return statePullRequestOutput(created, true), nil
 }
@@ -239,6 +278,11 @@ func (p *Provider) bootstrapStateSave(ctx context.Context, client *httpc.Client,
 		oid, err := p.resolveBaseRefOID(ctx, client, apiBase, owner, repo, baseRef)
 		if err != nil {
 			if isBranchNotFound(err) {
+				if pr != nil {
+					if defOID, defErr := p.getDefaultBranchHeadOID(ctx, client, apiBase, owner, repo); defErr == nil && defOID == "" {
+						return nil, fmt.Errorf("state_save: pull_request is not supported when initializing an empty repository (%s/%s has no commits yet) -- add an initial commit first, or remove pull_request", owner, repo)
+					}
+				}
 				return nil, fmt.Errorf("state_save: base_ref %q not found on %s/%s -- specify an existing branch, tag, or commit SHA to seed state from", baseRef, owner, repo)
 			}
 			return nil, fmt.Errorf("state_save: resolve base_ref %q: %w", baseRef, err)
@@ -258,6 +302,12 @@ func (p *Provider) bootstrapStateSave(ctx context.Context, client *httpc.Client,
 			return p.seedStateOnEmptyRepo(ctx, client, apiBase, owner, repo, path, branch, message, stateJSON)
 		}
 		baseOID = oid
+	}
+
+	if pr != nil {
+		if err := p.verifyPullRequestBaseBranch(ctx, client, apiBase, owner, repo, pr.base); err != nil {
+			return nil, err
+		}
 	}
 
 	// Create the state branch from the base OID. createOrResetBranch tolerates a

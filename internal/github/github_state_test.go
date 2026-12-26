@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1044,13 +1045,17 @@ const (
 // answers every GraphQL and REST call state_save makes, records the calls in
 // order, and captures the variables of the pull request calls.
 type stateSaveFake struct {
-	branchExists  bool             // the state branch exists; false makes state_save bootstrap it
-	emptyRepo     bool             // the repository has no commits (no default branch ref)
-	defaultBranch string           // default_branch returned by GET /repos/{owner}/{repo}
-	openPRs       []map[string]any // open pull requests the lookup returns, in order; none by default
-	commitErr     string           // GraphQL error message for createCommitOnBranch
-	lookupErr     string           // GraphQL error message for the pull request lookup
-	createErr     string           // GraphQL error message for createPullRequest
+	branchExists    bool             // the state branch exists; false makes state_save bootstrap it
+	emptyRepo       bool             // the repository has no commits (no default branch ref)
+	defaultBranch   string           // default_branch returned by GET /repos/{owner}/{repo}
+	stateBranch     string           // branch treated as the state branch for ref(qualifiedName:)
+	missingBranches map[string]bool  // branch names absent from refs/heads/
+	tagOnlyRefs     map[string]bool  // ref names present under refs/tags/ but absent from refs/heads/
+	openPRs         []map[string]any // open pull requests the lookup returns, in order; none by default
+	raceOpenPR      map[string]any   // open PR injected after a failed createPullRequest to simulate a race
+	commitErr       string           // GraphQL error message for createCommitOnBranch
+	lookupErr       string           // GraphQL error message for the pull request lookup
+	createErr       string           // GraphQL error message for createPullRequest
 
 	mu         sync.Mutex
 	calls      []string
@@ -1059,7 +1064,7 @@ type stateSaveFake struct {
 }
 
 func newStateSaveFake() *stateSaveFake {
-	return &stateSaveFake{branchExists: true, defaultBranch: "main"}
+	return &stateSaveFake{branchExists: true, defaultBranch: "main", stateBranch: prTestBranch}
 }
 
 func (f *stateSaveFake) record(call string) {
@@ -1108,13 +1113,33 @@ func (f *stateSaveFake) serve(w http.ResponseWriter, r *http.Request) {
 		f.record("find-pr")
 		f.mu.Lock()
 		f.lookupVars = req.Variables
+		openPRs := slices.Clone(f.openPRs)
 		f.mu.Unlock()
 		if f.lookupErr != "" {
 			respondGQLErrors(w, f.lookupErr, "UNPROCESSABLE")
 			return
 		}
-		nodes := make([]any, 0, len(f.openPRs))
-		for _, pr := range f.openPRs {
+		if strings.Contains(req.Query, "$after") && !strings.Contains(req.Query, "after: $after") {
+			respondGQLErrors(w, "Variable $after is declared but never used", "UNPROCESSABLE")
+			return
+		}
+		start := 0
+		if rawAfter, hasAfter := req.Variables["after"]; hasAfter {
+			if !strings.Contains(req.Query, "$after: String") || !strings.Contains(req.Query, "after: $after") {
+				respondGQLErrors(w, "Variable $after is not bound in pullRequests", "UNPROCESSABLE")
+				return
+			}
+			if after, ok := rawAfter.(string); ok && after != "" {
+				parsed, convErr := strconv.Atoi(strings.TrimPrefix(after, "cursor-"))
+				if convErr == nil && parsed >= 0 {
+					start = min(parsed, len(openPRs))
+				}
+			}
+		}
+		end := min(start+20, len(openPRs))
+		page := openPRs[start:end]
+		nodes := make([]any, 0, len(page))
+		for _, pr := range page {
 			node := maps.Clone(pr)
 			// Like GraphQL, return only the fields the query selects.
 			if !strings.Contains(req.Query, "isCrossRepository") {
@@ -1122,11 +1147,26 @@ func (f *stateSaveFake) serve(w http.ResponseWriter, r *http.Request) {
 			}
 			nodes = append(nodes, node)
 		}
-		respondGQLData(w, map[string]any{"repository": map[string]any{"pullRequests": map[string]any{"nodes": nodes}}})
+		hasNextPage := end < len(openPRs)
+		endCursor := ""
+		if hasNextPage {
+			endCursor = fmt.Sprintf("cursor-%d", end)
+		}
+		respondGQLData(w, map[string]any{"repository": map[string]any{"pullRequests": map[string]any{
+			"nodes": nodes,
+			"pageInfo": map[string]any{
+				"hasNextPage": hasNextPage,
+				"endCursor":   endCursor,
+			},
+		}}})
 	case strings.Contains(req.Query, "createPullRequest"):
 		f.record("create-pr")
 		f.mu.Lock()
 		f.createIn, _ = req.Variables["input"].(map[string]any)
+		if f.createErr != "" && f.raceOpenPR != nil {
+			f.openPRs = append(f.openPRs, f.raceOpenPR)
+			f.raceOpenPR = nil
+		}
 		f.mu.Unlock()
 		if f.createErr != "" {
 			respondGQLErrors(w, f.createErr, "UNPROCESSABLE")
@@ -1148,13 +1188,51 @@ func (f *stateSaveFake) serve(w http.ResponseWriter, r *http.Request) {
 		// base_ref resolution (must precede the ref(qualifiedName case: the
 		// query contains both).
 		f.record("base-ref-oid")
+		if f.emptyRepo {
+			respondGQLData(w, map[string]any{"repository": map[string]any{"branchRef": nil, "tagRef": nil}})
+			return
+		}
+		branchQual, _ := req.Variables["branch"].(string)
+		tagQual, _ := req.Variables["tag"].(string)
+		branchName := strings.TrimPrefix(branchQual, "refs/heads/")
+		tagName := strings.TrimPrefix(tagQual, "refs/tags/")
+		if f.tagOnlyRefs[tagName] {
+			respondGQLData(w, map[string]any{"repository": map[string]any{
+				"branchRef": nil,
+				"tagRef":    map[string]any{"target": map[string]any{"oid": prTestBaseOID}},
+			}})
+			return
+		}
+		if f.missingBranches[branchName] {
+			respondGQLData(w, map[string]any{"repository": map[string]any{"branchRef": nil, "tagRef": nil}})
+			return
+		}
 		respondGQLData(w, map[string]any{"repository": map[string]any{
 			"branchRef": map[string]any{"target": map[string]any{"oid": prTestBaseOID}},
 			"tagRef":    nil,
 		}})
 	case strings.Contains(req.Query, "ref(qualifiedName"):
-		f.record("branch-head")
-		if !f.branchExists {
+		qual, _ := req.Variables["qualifiedName"].(string)
+		branchName := strings.TrimPrefix(qual, "refs/heads/")
+		f.mu.Lock()
+		stateBranch := f.stateBranch
+		f.mu.Unlock()
+		if stateBranch == "" {
+			stateBranch = prTestBranch
+		}
+		if branchName == stateBranch {
+			f.record("branch-head")
+			if !f.branchExists {
+				respondGQLData(w, map[string]any{"repository": map[string]any{"ref": nil}})
+				return
+			}
+			respondGQLData(w, map[string]any{"repository": map[string]any{
+				"ref": map[string]any{"target": map[string]any{"oid": prTestBaseOID}},
+			}})
+			return
+		}
+		f.record("base-head")
+		if f.emptyRepo || f.missingBranches[branchName] || f.tagOnlyRefs[branchName] {
 			respondGQLData(w, map[string]any{"repository": map[string]any{"ref": nil}})
 			return
 		}
@@ -1198,6 +1276,11 @@ func (f *stateSaveFake) saveState(t *testing.T, extra map[string]any) (*sdkprovi
 		"api_base":  baseURL,
 	}
 	maps.Copy(inputs, extra)
+	if branch, ok := inputs["branch"].(string); ok && branch != "" {
+		f.mu.Lock()
+		f.stateBranch = branch
+		f.mu.Unlock()
+	}
 	return p.execute(context.Background(), inputs)
 }
 
@@ -1222,8 +1305,8 @@ func TestProvider_Execute_StateSave_PullRequest_OpensNew(t *testing.T) {
 	// number is normalized from the GraphQL float64 to an int.
 	assert.Equal(t, map[string]any{"number": 7, "url": prTestURL, "created": true}, result["pull_request"])
 
-	// The pull request is looked up, then opened, strictly after the commit.
-	assert.Equal(t, []string{"branch-head", "commit", "find-pr", "repo-id", "create-pr"}, f.callLog())
+	// The base branch is verified, the state commit lands, and then the pull request is opened.
+	assert.Equal(t, []string{"branch-head", "base-head", "commit", "find-pr", "repo-id", "create-pr"}, f.callLog())
 	lookup, create := f.captured()
 	assert.Equal(t, map[string]any{
 		"owner": "test-org", "name": "state-repo", "head": prTestBranch, "base": "main",
@@ -1261,7 +1344,7 @@ func TestProvider_Execute_StateSave_PullRequest_ReusesOpen(t *testing.T) {
 	}, result["pull_request"])
 
 	// The state was still committed, but no second pull request was opened.
-	assert.Equal(t, []string{"branch-head", "commit", "find-pr"}, f.callLog())
+	assert.Equal(t, []string{"branch-head", "base-head", "commit", "find-pr"}, f.callLog())
 }
 
 // headRefName matches on the branch name alone, so the lookup also returns pull
@@ -1286,7 +1369,7 @@ func TestProvider_Execute_StateSave_PullRequest_IgnoresForkPullRequests(t *testi
 				{"number": 12, "url": ownURL, "isCrossRepository": false},
 			},
 			want:      map[string]any{"number": 12, "url": ownURL, "created": false},
-			wantCalls: []string{"branch-head", "commit", "find-pr"},
+			wantCalls: []string{"branch-head", "base-head", "commit", "find-pr"},
 		},
 		{
 			name: "only a fork's pull request means a new one is opened",
@@ -1294,7 +1377,7 @@ func TestProvider_Execute_StateSave_PullRequest_IgnoresForkPullRequests(t *testi
 				{"number": 99, "url": forkURL, "isCrossRepository": true},
 			},
 			want:      map[string]any{"number": 7, "url": prTestURL, "created": true},
-			wantCalls: []string{"branch-head", "commit", "find-pr", "repo-id", "create-pr"},
+			wantCalls: []string{"branch-head", "base-head", "commit", "find-pr", "repo-id", "create-pr"},
 		},
 	}
 
@@ -1343,10 +1426,10 @@ func TestProvider_Execute_StateSave_PullRequest_BootstrapsBranch(t *testing.T) {
 	assert.Equal(t, prTestCommitOID, result["commit_oid"])
 	assert.Equal(t, map[string]any{"number": 7, "url": prTestURL, "created": true}, result["pull_request"])
 
-	// Branch created from base_ref, committed to, then the pull request opened
-	// against base_ref (the default base).
+	// Branch created from base_ref after verifying base exists under refs/heads/,
+	// committed to, then the pull request opened against base_ref.
 	assert.Equal(t, []string{
-		"branch-head", "base-ref-oid", "repo-id", "create-branch", "commit", "find-pr", "repo-id", "create-pr",
+		"branch-head", "base-ref-oid", "base-head", "repo-id", "create-branch", "commit", "find-pr", "repo-id", "create-pr",
 	}, f.callLog())
 	_, create := f.captured()
 	assert.Equal(t, prTestBranch, create["headRefName"])
@@ -1485,6 +1568,7 @@ func TestProvider_Execute_StateSave_PullRequest_InvalidInput(t *testing.T) {
 		{name: "empty block", pr: map[string]any{}, wantErr: "'pull_request.title' is required"},
 		{name: "blank title", pr: map[string]any{"title": ""}, wantErr: "'pull_request.title' is required"},
 		{name: "whitespace-only title", pr: map[string]any{"title": "  \t"}, wantErr: "'pull_request.title' is required"},
+		{name: "unknown field", pr: map[string]any{"title": "t", "drfat": true}, wantErr: `unknown pull_request field "drfat"`},
 		{name: "not an object", pr: "yes", wantErr: "'pull_request' must be an object"},
 	}
 
@@ -1563,12 +1647,12 @@ func TestProvider_Execute_StateSave_PullRequest_FailureAfterCommit(t *testing.T)
 		{
 			name:      "create mutation fails",
 			createErr: "Head sha can't be blank",
-			wantCalls: []string{"branch-head", "commit", "find-pr", "repo-id", "create-pr"},
+			wantCalls: []string{"branch-head", "base-head", "commit", "find-pr", "repo-id", "create-pr", "find-pr"},
 		},
 		{
 			name:      "lookup fails",
 			lookupErr: "Something went wrong while executing your query",
-			wantCalls: []string{"branch-head", "commit", "find-pr"},
+			wantCalls: []string{"branch-head", "base-head", "commit", "find-pr"},
 		},
 	}
 
@@ -1606,7 +1690,184 @@ func TestProvider_Execute_StateSave_PullRequest_CommitFailureSkipsPullRequest(t 
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "state save conflict")
-	assert.Equal(t, []string{"branch-head", "commit"}, f.callLog(), "no pull request for a commit that failed")
+	assert.Equal(t, []string{"branch-head", "base-head", "commit"}, f.callLog(), "no pull request for a commit that failed")
+}
+
+func TestProvider_Execute_StateSave_PullRequest_PaginatesOpenLookup(t *testing.T) {
+	t.Parallel()
+
+	makeForkPRs := func(count int) []map[string]any {
+		prs := make([]map[string]any, 0, count)
+		for i := 1; i <= count; i++ {
+			prs = append(prs, map[string]any{
+				"number":            100 + i,
+				"url":               fmt.Sprintf("https://github.com/test-org/state-repo/pull/%d", 100+i),
+				"isCrossRepository": true,
+			})
+		}
+		return prs
+	}
+
+	const ownURL = "https://github.com/test-org/state-repo/pull/55"
+
+	tests := []struct {
+		name          string
+		openPRs       []map[string]any
+		wantPR        map[string]any
+		wantCalls     []string
+		wantAfterPage string
+	}{
+		{
+			name: "reuses same-repository PR on page 2 behind 20 fork PRs",
+			openPRs: append(makeForkPRs(20), map[string]any{
+				"number": 55, "url": ownURL, "isCrossRepository": false,
+			}),
+			wantPR:        map[string]any{"number": 55, "url": ownURL, "created": false},
+			wantCalls:     []string{"branch-head", "base-head", "commit", "find-pr", "find-pr"},
+			wantAfterPage: "cursor-20",
+		},
+		{
+			name:          "opens new PR when all pages contain only fork PRs",
+			openPRs:       makeForkPRs(21),
+			wantPR:        map[string]any{"number": 7, "url": prTestURL, "created": true},
+			wantCalls:     []string{"branch-head", "base-head", "commit", "find-pr", "find-pr", "repo-id", "create-pr"},
+			wantAfterPage: "cursor-20",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newStateSaveFake()
+			f.openPRs = tc.openPRs
+			output, err := f.saveState(t, map[string]any{
+				"pull_request": map[string]any{"title": "intent: hello sandbox", "base": "main"},
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPR, output.Data.(map[string]any)["pull_request"])
+			assert.Equal(t, tc.wantCalls, f.callLog())
+			lookup, _ := f.captured()
+			assert.Equal(t, tc.wantAfterPage, lookup["after"])
+		})
+	}
+}
+
+func TestProvider_Execute_StateSave_PullRequest_BaseBranchVerifiedBeforeWrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		branchExists    bool
+		missingBranches map[string]bool
+		tagOnlyRefs     map[string]bool
+		baseRef         string
+		prBase          string
+		wantErrContains []string
+		wantCalls       []string
+	}{
+		{
+			name:            "nonexistent pull_request.base on existing branch fails before commit",
+			branchExists:    true,
+			missingBranches: map[string]bool{"nonexistent": true},
+			prBase:          "nonexistent",
+			wantErrContains: []string{"nonexistent", "refs/heads/"},
+			wantCalls:       []string{"branch-head", "base-head"},
+		},
+		{
+			name:            "nonexistent pull_request.base on bootstrap fails before branch creation",
+			branchExists:    false,
+			missingBranches: map[string]bool{"nonexistent": true},
+			baseRef:         "main",
+			prBase:          "nonexistent",
+			wantErrContains: []string{"nonexistent", "refs/heads/"},
+			wantCalls:       []string{"branch-head", "base-ref-oid", "base-head"},
+		},
+		{
+			name:            "tag-only base_ref without pull_request.base on existing branch fails before commit",
+			branchExists:    true,
+			tagOnlyRefs:     map[string]bool{"v1.0.0": true},
+			baseRef:         "v1.0.0",
+			wantErrContains: []string{"v1.0.0", "refs/heads/"},
+			wantCalls:       []string{"branch-head", "base-head"},
+		},
+		{
+			name:            "tag-only base_ref without pull_request.base on bootstrap fails before branch creation",
+			branchExists:    false,
+			tagOnlyRefs:     map[string]bool{"v1.0.0": true},
+			baseRef:         "v1.0.0",
+			wantErrContains: []string{"v1.0.0", "refs/heads/"},
+			wantCalls:       []string{"branch-head", "base-ref-oid", "base-head"},
+		},
+		{
+			name:         "tag-only base_ref with explicit pull_request.base succeeds",
+			branchExists: false,
+			tagOnlyRefs:  map[string]bool{"v1.0.0": true},
+			baseRef:      "v1.0.0",
+			prBase:       "main",
+			wantCalls:    []string{"branch-head", "base-ref-oid", "base-head", "repo-id", "create-branch", "commit", "find-pr", "repo-id", "create-pr"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newStateSaveFake()
+			f.branchExists = tc.branchExists
+			f.missingBranches = tc.missingBranches
+			f.tagOnlyRefs = tc.tagOnlyRefs
+
+			pr := map[string]any{"title": "intent: hello sandbox"}
+			if tc.prBase != "" {
+				pr["base"] = tc.prBase
+			}
+			extra := map[string]any{"pull_request": pr}
+			if tc.baseRef != "" {
+				extra["base_ref"] = tc.baseRef
+			}
+
+			output, err := f.saveState(t, extra)
+			assert.Equal(t, tc.wantCalls, f.callLog())
+			if len(tc.wantErrContains) == 0 {
+				require.NoError(t, err)
+				result := output.Data.(map[string]any)
+				assert.Equal(t, map[string]any{"number": 7, "url": prTestURL, "created": true}, result["pull_request"])
+				_, create := f.captured()
+				assert.Equal(t, tc.prBase, create["baseRefName"])
+				return
+			}
+
+			require.Error(t, err)
+			assert.Nil(t, output)
+			for _, substr := range tc.wantErrContains {
+				assert.Contains(t, err.Error(), substr)
+			}
+		})
+	}
+}
+
+func TestProvider_Execute_StateSave_PullRequest_ConcurrentCreateRaceReusesPR(t *testing.T) {
+	t.Parallel()
+
+	const raceURL = "https://github.com/test-org/state-repo/pull/42"
+
+	f := newStateSaveFake()
+	f.createErr = "A pull request already exists for test-org:intent/hello-sandbox."
+	f.raceOpenPR = map[string]any{"number": 42, "url": raceURL, "isCrossRepository": false}
+
+	output, err := f.saveState(t, map[string]any{
+		"pull_request": map[string]any{"title": "intent: hello sandbox", "base": "main"},
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, output)
+	result := output.Data.(map[string]any)
+	assert.Equal(t, true, result["success"])
+	assert.Equal(t, prTestCommitOID, result["commit_oid"])
+	assert.Equal(t, map[string]any{"number": 42, "url": raceURL, "created": false}, result["pull_request"])
+	assert.Equal(t, []string{"branch-head", "base-head", "commit", "find-pr", "repo-id", "create-pr", "find-pr"}, f.callLog())
 }
 
 func TestProvider_Execute_StateSave_PullRequest_EmptyRepoUnsupported(t *testing.T) {
