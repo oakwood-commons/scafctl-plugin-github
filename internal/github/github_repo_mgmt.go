@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/oakwood-commons/httpc"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
+	sdkhelper "github.com/oakwood-commons/scafctl-plugin-sdk/provider/schemahelper"
 )
 
 // Repository management operations use the GraphQL API where mutations are
@@ -234,18 +236,76 @@ func (p *Provider) executeCreateRepoGraphQL(ctx context.Context, client *httpc.C
 	return actionOutput("create_repo", repoNode), nil
 }
 
+// wrapAutoInitError attaches remediation guidance when GitHub rejects an
+// unsigned initial commit with HTTP 409 or 422 while auto_init is enabled.
+func wrapAutoInitError(err error) error {
+	var restErr *restError
+	if errors.As(err, &restErr) && (restErr.StatusCode == http.StatusConflict || restErr.StatusCode == http.StatusUnprocessableEntity) {
+		return fmt.Errorf("%w (when auto_init is true in organizations requiring signed commits or enforcing branch rulesets, personal and OAuth tokens create unsigned initial commits that GitHub rejects; authenticate with a GitHub App installation token, configure a ruleset bypass actor for initial creation, or set auto_init: false)", err)
+	}
+	return err
+}
+
+// escapePathSegment validates that a single REST path segment is non-empty and
+// not a dot-segment ("." or ".."), returning its URL-escaped form.
+func escapePathSegment(operation, field, value string) (string, error) {
+	if value == "" {
+		return "", fmt.Errorf("%s: '%s' cannot be empty", operation, field)
+	}
+	if value == "." || value == ".." {
+		return "", fmt.Errorf("%s: invalid '%s' %q: dot segments are not allowed", operation, field, value)
+	}
+	return url.PathEscape(value), nil
+}
+
+// extractOptionalBool validates that an optional input, if present and non-nil,
+// is a boolean.
+func extractOptionalBool(inputs map[string]any, operation, key string) (bool, bool, error) {
+	raw, exists := inputs[key]
+	if !exists || raw == nil {
+		return false, false, nil
+	}
+	v, ok := raw.(bool)
+	if !ok {
+		return false, false, fmt.Errorf("%s: '%s' must be a boolean, got %T", operation, key, raw)
+	}
+	return v, true, nil
+}
+
+// extractOptionalString validates that an optional input, if present and non-nil,
+// is a string and returns it without modifying whitespace.
+func extractOptionalString(inputs map[string]any, operation, key string) (string, error) {
+	raw, exists := inputs[key]
+	if !exists || raw == nil {
+		return "", nil
+	}
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("%s: '%s' must be a string, got %T", operation, key, raw)
+	}
+	return s, nil
+}
+
 // initRepoWithReadme creates an initial README.md via the Contents API to
 // establish the default branch on an empty repository. This only requires
 // `repo` scope, unlike POST /orgs/{org}/repos which requires org admin.
 // nameWithOwner is the full "owner/repo" path (e.g. "oakwood-commons/my-repo").
 func (p *Provider) initRepoWithReadme(ctx context.Context, client *httpc.Client, apiBase, nameWithOwner string) error {
-	repoName := nameWithOwner
-	if idx := strings.LastIndex(nameWithOwner, "/"); idx >= 0 {
-		repoName = nameWithOwner[idx+1:]
+	owner, repoName, hasSlash := strings.Cut(nameWithOwner, "/")
+	if !hasSlash || owner == "" || repoName == "" {
+		return fmt.Errorf("initializing repository with README: invalid owner/repo %q", nameWithOwner)
 	}
+	escapedOwner, err := escapePathSegment("create_repo", "owner", owner)
+	if err != nil {
+		return err
+	}
+	escapedRepo, err := escapePathSegment("create_repo", "repo", repoName)
+	if err != nil {
+		return err
+	}
+	restURL := fmt.Sprintf("%s/repos/%s/%s/contents/README.md", apiBase, escapedOwner, escapedRepo)
 
 	content := base64.StdEncoding.EncodeToString([]byte("# " + repoName + "\n"))
-	url := fmt.Sprintf("%s/repos/%s/contents/%s", apiBase, nameWithOwner, "README.md")
 	reqBody := map[string]any{
 		"message": "Initial commit",
 		"content": content,
@@ -264,17 +324,17 @@ func (p *Provider) initRepoWithReadme(ctx context.Context, client *httpc.Client,
 			case <-timer.C:
 			}
 		}
-		_, lastErr = p.doRESTRequest(ctx, client, http.MethodPut, url, reqBody)
+		_, lastErr = p.doRESTRequest(ctx, client, http.MethodPut, restURL, reqBody)
 		if lastErr == nil {
 			return nil
 		}
 		// Only retry on 404 (eventual consistency); fail immediately on other errors
 		var restErr *restError
 		if !errors.As(lastErr, &restErr) || restErr.StatusCode != http.StatusNotFound {
-			return lastErr
+			return wrapAutoInitError(lastErr)
 		}
 	}
-	return lastErr
+	return wrapAutoInitError(lastErr)
 }
 
 // executeCreateRepoREST creates a repository using the REST API.
@@ -302,8 +362,13 @@ func (p *Provider) executeCreateRepoREST(ctx context.Context, client *httpc.Clie
 	}
 	reqBody["visibility"] = visibility
 
+	escapedOwner, err := escapePathSegment("create_repo", "owner", owner)
+	if err != nil {
+		return nil, err
+	}
+
 	// Try org endpoint first.
-	orgURL := fmt.Sprintf("%s/orgs/%s/repos", apiBase, owner)
+	orgURL := fmt.Sprintf("%s/orgs/%s/repos", apiBase, escapedOwner)
 	result, err := p.doRESTRequest(ctx, client, http.MethodPost, orgURL, reqBody)
 	if err != nil {
 		// If 404, the owner is a user account — fall back to /user/repos.
@@ -312,9 +377,15 @@ func (p *Provider) executeCreateRepoREST(ctx context.Context, client *httpc.Clie
 			userURL := fmt.Sprintf("%s/user/repos", apiBase)
 			result, err = p.doRESTRequest(ctx, client, http.MethodPost, userURL, reqBody)
 			if err != nil {
+				if autoInit {
+					return nil, wrapAutoInitError(err)
+				}
 				return nil, err
 			}
 		} else {
+			if autoInit {
+				return nil, wrapAutoInitError(err)
+			}
 			return nil, err
 		}
 	}
@@ -342,76 +413,830 @@ func (p *Provider) resolveOwnerID(ctx context.Context, client *httpc.Client, api
 	return id, nil
 }
 
-// ─── Create Ruleset (REST) ───────────────────────────────────────────────────
+// ─── Rulesets (REST) ─────────────────────────────────────────────────────────
 //
-// Repository rulesets replace legacy branch protection rules and tag protection.
-// They support branch and tag targets with flexible rule composition.
-// The REST API is used because the GraphQL mutations for rulesets have complex
-// nested union input types that don't map cleanly to a flat input schema.
+// Rulesets replace legacy branch protection rules and tag protection.
+// They support branch, tag, and push targets with flexible rule composition,
+// bypass actors, and condition maps. The REST API is used because the GraphQL
+// mutations for rulesets use nested union input types that do not map cleanly
+// to a flat input schema.
 
-// maxApprovingReviewCount is GitHub's upper bound for pull_request ruleset approvals.
-const maxApprovingReviewCount = 10
+const (
+	// maxApprovingReviewCount is GitHub's upper bound for pull_request ruleset approvals.
+	maxApprovingReviewCount = 10
+	// rulesetLookupPerPage is the page size used when resolving ruleset_name to an ID.
+	rulesetLookupPerPage = 100
+	// maxRulesetLookupPages bounds pagination when searching rulesets by name.
+	maxRulesetLookupPages = 10
+)
+
+func rulesetIDSchema() *jsonschema.Schema {
+	return sdkhelper.IntProp(
+		"Ruleset ID (required for get_ruleset, update_ruleset, and delete_ruleset; optional for create_or_update_ruleset)",
+		sdkhelper.WithMinimum(1),
+	)
+}
+
+func rulesetConditionsSchema() *jsonschema.Schema {
+	return sdkhelper.ObjectProp(
+		"Full GitHub ruleset conditions object (for example ref_name, repository_name, or repository_property). Overrides or supplements include_refs and exclude_refs.",
+		nil,
+		nil,
+	)
+}
+
+func rulesetBypassActorsSchema() *jsonschema.Schema {
+	actorIDMin := 1.0
+	return sdkhelper.ArrayProp("Bypass actors permitted to bypass ruleset checks",
+		sdkhelper.WithItems(sdkhelper.ObjectProp(
+			"Bypass actor entry",
+			[]string{"actor_type"},
+			map[string]*jsonschema.Schema{
+				"actor_id": {
+					Description: "Numeric ID of the bypass actor (omitted or null for OrganizationAdmin, DeployKey, or EnterpriseOwner)",
+					Types:       []string{"integer", "null"},
+					Minimum:     &actorIDMin,
+				},
+				"actor_type": sdkhelper.StringProp("Type of actor permitted to bypass the ruleset",
+					sdkhelper.WithEnum("Integration", "OrganizationAdmin", "RepositoryRole", "Team", "User", "DeployKey", "EnterpriseOwner", "EnterpriseRole"),
+				),
+				"bypass_mode": sdkhelper.StringProp("When the actor can bypass the ruleset",
+					sdkhelper.WithEnum("always", "pull_request", "exempt"),
+				),
+			},
+		)),
+		sdkhelper.WithMaxItems(100),
+	)
+}
+
+func rulesetRulesSchema() *jsonschema.Schema {
+	return sdkhelper.ArrayProp("Raw GitHub ruleset rule entries combined with convenience rule fields",
+		sdkhelper.WithItems(sdkhelper.ObjectProp(
+			"Ruleset rule entry",
+			[]string{"type"},
+			map[string]*jsonschema.Schema{
+				"type": sdkhelper.StringProp(
+					"GitHub ruleset rule type (for example pull_request, required_status_checks, required_signatures, copilot_code_review, max_file_size)",
+					sdkhelper.WithMinLength(1),
+				),
+				"parameters": sdkhelper.ObjectProp("Rule-specific parameters object", nil, nil),
+			},
+		)),
+		sdkhelper.WithMaxItems(100),
+	)
+}
+
+func repoRulesetsURL(operation, apiBase, owner, repo string) (string, error) {
+	escapedOwner, err := escapePathSegment(operation, "owner", strings.ToLower(owner))
+	if err != nil {
+		return "", err
+	}
+	escapedRepo, err := escapePathSegment(operation, "repo", strings.ToLower(repo))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/repos/%s/%s/rulesets", apiBase, escapedOwner, escapedRepo), nil
+}
+
+func (p *Provider) executeListRulesets(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	baseURL, err := repoRulesetsURL("list_rulesets", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedListRulesets(ctx, client, "list_rulesets", baseURL, inputs)
+}
+
+func (p *Provider) executeGetRuleset(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	baseURL, err := repoRulesetsURL("get_ruleset", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedGetRuleset(ctx, client, "get_ruleset", baseURL, inputs)
+}
 
 func (p *Provider) executeCreateRuleset(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
-	rulesetName := getStringInput(inputs, "ruleset_name")
-	if rulesetName == "" {
-		return nil, requiredInputError("create_ruleset", "ruleset_name", inputs, "")
+	baseURL, err := repoRulesetsURL("create_ruleset", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedCreateRuleset(ctx, client, "create_ruleset", baseURL, inputs)
+}
+
+func (p *Provider) executeUpdateRuleset(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	baseURL, err := repoRulesetsURL("update_ruleset", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedUpdateRuleset(ctx, client, "update_ruleset", baseURL, inputs)
+}
+
+func (p *Provider) executeDeleteRuleset(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	baseURL, err := repoRulesetsURL("delete_ruleset", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedDeleteRuleset(ctx, client, "delete_ruleset", baseURL, inputs)
+}
+
+func (p *Provider) executeCreateOrUpdateRuleset(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	baseURL, err := repoRulesetsURL("create_or_update_ruleset", apiBase, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return p.executeScopedCreateOrUpdateRuleset(ctx, client, "create_or_update_ruleset", baseURL, "Repository", inputs)
+}
+
+func (p *Provider) executeScopedListRulesets(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, inputs map[string]any) (*sdkprovider.Output, error) {
+	perPage := getPerPage(inputs)
+	restURL := fmt.Sprintf("%s?per_page=%d", rulesetsBaseURL, perPage)
+	result, err := p.doRESTRequest(ctx, client, http.MethodGet, restURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return readOutput(result), nil
+}
+
+func (p *Provider) executeScopedGetRuleset(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, inputs map[string]any) (*sdkprovider.Output, error) {
+	rulesetID, err := requirePositiveIntInput(inputs, operation, "ruleset_id")
+	if err != nil {
+		return nil, err
+	}
+	restURL := fmt.Sprintf("%s/%d", rulesetsBaseURL, rulesetID)
+	result, err := p.doRESTRequest(ctx, client, http.MethodGet, restURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return readOutput(result), nil
+}
+
+func (p *Provider) executeScopedCreateRuleset(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, inputs map[string]any) (*sdkprovider.Output, error) {
+	reqBody, err := buildRulesetPayload(operation, inputs, true)
+	if err != nil {
+		return nil, err
+	}
+	result, err := p.doRESTRequest(ctx, client, http.MethodPost, rulesetsBaseURL, reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return actionOutput(operation, result), nil
+}
+
+func (p *Provider) executeScopedUpdateRuleset(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, inputs map[string]any) (*sdkprovider.Output, error) {
+	rulesetID, err := requirePositiveIntInput(inputs, operation, "ruleset_id")
+	if err != nil {
+		return nil, err
+	}
+	return p.putScopedRulesetUpdate(ctx, client, operation, rulesetsBaseURL, rulesetID, inputs)
+}
+
+func (p *Provider) executeScopedDeleteRuleset(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, inputs map[string]any) (*sdkprovider.Output, error) {
+	rulesetID, err := requirePositiveIntInput(inputs, operation, "ruleset_id")
+	if err != nil {
+		return nil, err
+	}
+	restURL := fmt.Sprintf("%s/%d", rulesetsBaseURL, rulesetID)
+	result, err := p.doRESTRequest(ctx, client, http.MethodDelete, restURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return actionOutput(operation, result), nil
+}
+
+func (p *Provider) acquireRulesetLock(ctx context.Context, key string) (func(), error) {
+	val, _ := p.rulesetLocks.LoadOrStore(key, make(chan struct{}, 1))
+	sem := val.(chan struct{})
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *Provider) executeScopedCreateOrUpdateRuleset(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL, expectedSourceType string, inputs map[string]any) (*sdkprovider.Output, error) {
+	if rawID, hasID := inputs["ruleset_id"]; hasID && rawID != nil {
+		rulesetID, err := requirePositiveIntInput(inputs, operation, "ruleset_id")
+		if err != nil {
+			return nil, err
+		}
+		return p.putScopedRulesetUpdate(ctx, client, operation, rulesetsBaseURL, rulesetID, inputs)
 	}
 
-	target := getStringInput(inputs, "target")
-	if target == "" {
+	rulesetName, err := extractOptionalTrimmedString(inputs, operation, "ruleset_name")
+	if err != nil {
+		return nil, err
+	}
+	if rulesetName == "" {
+		return nil, requiredInputError(operation, "ruleset_name", inputs, "provide 'ruleset_name' or 'ruleset_id'")
+	}
+
+	// Validate update-shape fields before issuing any network lookup.
+	if _, err := buildRulesetPayload(operation, inputs, false); err != nil {
+		return nil, err
+	}
+
+	unlockName, err := p.acquireRulesetLock(ctx, strings.ToLower(rulesetsBaseURL)+"#name/"+rulesetName)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	existingID, err := p.findRulesetIDByName(ctx, client, rulesetsBaseURL, rulesetName, expectedSourceType)
+	if err != nil {
+		unlockName()
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	if existingID > 0 {
+		// Release the name lock before acquiring the ID lock so callers using
+		// ruleset_id directly and callers resolving by name always share one lock.
+		unlockName()
+		return p.putScopedRulesetUpdate(ctx, client, operation, rulesetsBaseURL, existingID, inputs)
+	}
+	defer unlockName()
+
+	reqBody, err := buildRulesetPayload(operation, inputs, true)
+	if err != nil {
+		return nil, err
+	}
+	result, err := p.doRESTRequest(ctx, client, http.MethodPost, rulesetsBaseURL, reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return actionOutput(operation, result), nil
+}
+
+func (p *Provider) putScopedRulesetUpdate(ctx context.Context, client *httpc.Client, operation, rulesetsBaseURL string, rulesetID int, inputs map[string]any) (*sdkprovider.Output, error) {
+	reqBody, err := buildRulesetPayload(operation, inputs, false)
+	if err != nil {
+		return nil, err
+	}
+
+	unlock, err := p.acquireRulesetLock(ctx, fmt.Sprintf("%s/%d", strings.ToLower(rulesetsBaseURL), rulesetID))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	defer unlock()
+
+	restURL := fmt.Sprintf("%s/%d", rulesetsBaseURL, rulesetID)
+	rawRulesVal, hasRawRules := inputs["rules"]
+	if (!hasRawRules || rawRulesVal == nil) && hasConvenienceRuleInputs(inputs) {
+		existingObj, getErr := p.doRESTRequest(ctx, client, http.MethodGet, restURL, nil)
+		if getErr != nil {
+			return nil, fmt.Errorf("%s: fetching existing ruleset: %w", operation, getErr)
+		}
+		existingMap, ok := existingObj.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: unexpected ruleset response type %T", operation, existingObj)
+		}
+		existingRules, parseErr := extractExistingRulesetRules(existingMap)
+		if parseErr != nil {
+			return nil, fmt.Errorf("%s: %w", operation, parseErr)
+		}
+		reqBody["rules"] = patchRulesetConvenienceRules(existingRules, inputs)
+	}
+	result, err := p.doRESTRequest(ctx, client, http.MethodPut, restURL, reqBody)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	return actionOutput(operation, result), nil
+}
+
+func extractExistingRulesetRules(rulesetObj map[string]any) ([]map[string]any, error) {
+	rawRules, exists := rulesetObj["rules"]
+	if !exists || rawRules == nil {
+		return nil, nil
+	}
+	items, ok := rawRules.([]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected existing rules type %T", rawRules)
+	}
+	rules := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok || m == nil {
+			continue
+		}
+		rules = append(rules, m)
+	}
+	return rules, nil
+}
+
+func patchRulesetConvenienceRules(existingRules []map[string]any, inputs map[string]any) []map[string]any {
+	removeTypes := map[string]bool{}
+	desiredRules := map[string]map[string]any{}
+
+	for _, r := range buildRulesetRules(inputs) {
+		if rt, ok := r["type"].(string); ok {
+			desiredRules[rt] = r
+		}
+	}
+
+	if raw, ok := inputs["required_status_checks_contexts"]; ok && raw != nil {
+		if _, set := desiredRules["required_status_checks"]; !set {
+			removeTypes["required_status_checks"] = true
+		}
+	}
+	zeroApprovalsRequested := false
+	if raw, ok := inputs["required_approving_review_count"]; ok && raw != nil {
+		if _, set := desiredRules["pull_request"]; !set {
+			zeroApprovalsRequested = true
+		}
+	}
+	if v, ok := getBoolInput(inputs, "requires_commit_signatures"); ok && !v {
+		removeTypes["required_signatures"] = true
+	}
+	if v, ok := getBoolInput(inputs, "required_linear_history"); ok && !v {
+		removeTypes["required_linear_history"] = true
+	}
+	if v, ok := getBoolInput(inputs, "allow_force_pushes"); ok && v {
+		removeTypes["non_fast_forward"] = true
+	}
+	if v, ok := getBoolInput(inputs, "allow_deletions"); ok && v {
+		removeTypes["deletion"] = true
+	}
+
+	merged := make([]map[string]any, 0, len(existingRules)+len(desiredRules))
+	seen := make(map[string]bool, len(desiredRules))
+	for _, existing := range existingRules {
+		rt, _ := existing["type"].(string)
+		if removeTypes[rt] {
+			continue
+		}
+		if rt == "pull_request" && zeroApprovalsRequested {
+			seen[rt] = true
+			merged = append(merged, mergePullRequestRule(existing, map[string]any{
+				"type": "pull_request",
+				"parameters": map[string]any{
+					"required_approving_review_count": 0,
+				},
+			}))
+			continue
+		}
+		if replacement, replace := desiredRules[rt]; replace {
+			seen[rt] = true
+			switch rt {
+			case "pull_request":
+				merged = append(merged, mergePullRequestRule(existing, replacement))
+			case "required_status_checks":
+				merged = append(merged, mergeRequiredStatusChecksRule(existing, replacement))
+			default:
+				merged = append(merged, replacement)
+			}
+			continue
+		}
+		merged = append(merged, existing)
+	}
+
+	for _, rt := range []string{
+		"required_status_checks",
+		"pull_request",
+		"required_signatures",
+		"required_linear_history",
+		"non_fast_forward",
+		"deletion",
+	} {
+		if !seen[rt] {
+			if r, ok := desiredRules[rt]; ok {
+				merged = append(merged, r)
+			}
+		}
+	}
+	return merged
+}
+
+func mergePullRequestRule(existing, replacement map[string]any) map[string]any {
+	existingParams, ok := existing["parameters"].(map[string]any)
+	if !ok {
+		return replacement
+	}
+	replacementParams, ok := replacement["parameters"].(map[string]any)
+	if !ok {
+		return replacement
+	}
+	paramsCopy := make(map[string]any, len(existingParams)+1)
+	for k, v := range existingParams {
+		paramsCopy[k] = v
+	}
+	if count, hasCount := replacementParams["required_approving_review_count"]; hasCount {
+		paramsCopy["required_approving_review_count"] = count
+	}
+	return map[string]any{
+		"type":       "pull_request",
+		"parameters": paramsCopy,
+	}
+}
+
+func mergeRequiredStatusChecksRule(existing, replacement map[string]any) map[string]any {
+	existingParams, ok := existing["parameters"].(map[string]any)
+	if !ok {
+		return replacement
+	}
+	replacementParams, ok := replacement["parameters"].(map[string]any)
+	if !ok {
+		return replacement
+	}
+
+	// Index existing check entries by context so integration_id and other
+	// per-check metadata are preserved for retained contexts.
+	existingChecksByContext := map[string][]map[string]any{}
+	if rawChecks, ok := existingParams["required_status_checks"].([]any); ok {
+		for _, item := range rawChecks {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if ctxName, _ := m["context"].(string); ctxName != "" {
+				checkCopy := make(map[string]any, len(m))
+				for k, v := range m {
+					checkCopy[k] = v
+				}
+				existingChecksByContext[ctxName] = append(existingChecksByContext[ctxName], checkCopy)
+			}
+		}
+	}
+
+	paramsCopy := make(map[string]any, len(existingParams)+1)
+	for k, v := range existingParams {
+		paramsCopy[k] = v
+	}
+
+	if newChecks, ok := replacementParams["required_status_checks"].([]map[string]any); ok {
+		mergedChecks := make([]map[string]any, 0, len(newChecks))
+		seenContexts := make(map[string]bool, len(newChecks))
+		for _, nc := range newChecks {
+			ctxName, _ := nc["context"].(string)
+			if seenContexts[ctxName] {
+				continue
+			}
+			seenContexts[ctxName] = true
+			if prevList, found := existingChecksByContext[ctxName]; found {
+				mergedChecks = append(mergedChecks, prevList...)
+				continue
+			}
+			mergedChecks = append(mergedChecks, nc)
+		}
+		paramsCopy["required_status_checks"] = mergedChecks
+	}
+
+	return map[string]any{
+		"type":       "required_status_checks",
+		"parameters": paramsCopy,
+	}
+}
+
+func (p *Provider) findRulesetIDByName(ctx context.Context, client *httpc.Client, rulesetsBaseURL, rulesetName, expectedSourceType string) (int, error) {
+	for page := 1; page <= maxRulesetLookupPages; page++ {
+		listURL := fmt.Sprintf("%s?per_page=%d", rulesetsBaseURL, rulesetLookupPerPage)
+		if expectedSourceType == "Repository" {
+			listURL += "&includes_parents=false"
+		}
+		if page > 1 {
+			listURL += fmt.Sprintf("&page=%d", page)
+		}
+		result, err := p.doRESTRequest(ctx, client, http.MethodGet, listURL, nil)
+		if err != nil {
+			return 0, fmt.Errorf("listing rulesets: %w", err)
+		}
+		items, ok := result.([]any)
+		if !ok {
+			return 0, fmt.Errorf("unexpected rulesets list response type %T", result)
+		}
+		for _, item := range items {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := m["name"].(string)
+			if name != rulesetName {
+				continue
+			}
+			if sourceType, _ := m["source_type"].(string); expectedSourceType != "" && sourceType != "" && !strings.EqualFold(sourceType, expectedSourceType) {
+				continue
+			}
+			if id, ok := getIntInput(m, "id"); ok && id >= 1 {
+				return id, nil
+			}
+		}
+		if len(items) < rulesetLookupPerPage {
+			return 0, nil
+		}
+		if page == maxRulesetLookupPages {
+			return 0, fmt.Errorf("ruleset lookup exceeded %d pages without finding %q", maxRulesetLookupPages, rulesetName)
+		}
+	}
+	return 0, nil
+}
+
+func buildRulesetPayload(operation string, inputs map[string]any, isCreate bool) (map[string]any, error) {
+	rulesetName, err := extractOptionalTrimmedString(inputs, operation, "ruleset_name")
+	if err != nil {
+		return nil, err
+	}
+	if isCreate && rulesetName == "" {
+		return nil, requiredInputError(operation, "ruleset_name", inputs, "")
+	}
+
+	target, err := extractOptionalTrimmedString(inputs, operation, "target")
+	if err != nil {
+		return nil, err
+	}
+	target = strings.ToLower(target)
+	if target != "" && target != "branch" && target != "tag" && target != "push" {
+		return nil, fmt.Errorf("%s: invalid 'target' %q: must be one of branch, tag, push", operation, target)
+	}
+	if isCreate && target == "" {
 		target = "branch"
 	}
 
-	enforcement := getStringInput(inputs, "enforcement")
-	if enforcement == "" {
-		enforcement = "active"
+	enforcement, err := extractOptionalTrimmedString(inputs, operation, "enforcement")
+	if err != nil {
+		return nil, err
 	}
-
-	// Build conditions from include/exclude ref patterns
-	includeRefs := getStringSliceInput(inputs, "include_refs")
-	excludeRefs := getStringSliceInput(inputs, "exclude_refs")
-	if len(includeRefs) == 0 {
-		return nil, requiredInputError("create_ruleset", "include_refs", inputs, `e.g. ["refs/heads/main"]`)
+	enforcement = strings.ToLower(enforcement)
+	if enforcement != "" && enforcement != "active" && enforcement != "disabled" && enforcement != "evaluate" {
+		return nil, fmt.Errorf("%s: invalid 'enforcement' %q: must be one of active, disabled, evaluate", operation, enforcement)
+	}
+	if isCreate && enforcement == "" {
+		enforcement = "active"
 	}
 
 	if rawApprovals, hasApprovals := inputs["required_approving_review_count"]; hasApprovals && rawApprovals != nil {
 		approvals, ok := getIntInput(inputs, "required_approving_review_count")
 		if !ok || approvals < 0 || approvals > maxApprovingReviewCount {
-			return nil, fmt.Errorf("create_ruleset: 'required_approving_review_count' must be an integer between 0 and %d", maxApprovingReviewCount)
+			return nil, fmt.Errorf("%s: 'required_approving_review_count' must be an integer between 0 and %d", operation, maxApprovingReviewCount)
 		}
 	}
 
-	// Ensure exclude is never null (API requires an array)
-	if excludeRefs == nil {
-		excludeRefs = []string{}
+	if _, err := extractStrictStringSlice(inputs, operation, "required_status_checks_contexts"); err != nil {
+		return nil, err
+	}
+	for _, boolKey := range []string{
+		"requires_commit_signatures",
+		"required_linear_history",
+		"allow_force_pushes",
+		"allow_deletions",
+	} {
+		if _, _, err := extractOptionalBool(inputs, operation, boolKey); err != nil {
+			return nil, err
+		}
 	}
 
-	conditions := map[string]any{
-		"ref_name": map[string]any{
-			"include": includeRefs,
-			"exclude": excludeRefs,
-		},
+	reqBody := map[string]any{}
+	if rulesetName != "" {
+		reqBody["name"] = rulesetName
+	}
+	if target != "" {
+		reqBody["target"] = target
+	}
+	if enforcement != "" {
+		reqBody["enforcement"] = enforcement
 	}
 
-	// Build rules from individual boolean/parameter fields
-	rules := buildRulesetRules(inputs)
-
-	reqBody := map[string]any{
-		"name":        rulesetName,
-		"target":      target,
-		"enforcement": enforcement,
-		"conditions":  conditions,
-		"rules":       rules,
-	}
-
-	url := fmt.Sprintf("%s/repos/%s/%s/rulesets", apiBase, owner, repo)
-	result, err := p.doRESTRequest(ctx, client, http.MethodPost, url, reqBody)
+	conditions, err := buildRulesetConditions(operation, inputs, target, isCreate)
 	if err != nil {
 		return nil, err
 	}
+	if conditions != nil {
+		reqBody["conditions"] = conditions
+	}
 
-	return actionOutput("create_ruleset", result), nil
+	if rawActors, hasActors := inputs["bypass_actors"]; hasActors && rawActors != nil {
+		actors, err := parseBypassActors(operation, rawActors)
+		if err != nil {
+			return nil, err
+		}
+		reqBody["bypass_actors"] = actors
+	}
+
+	rawRulesVal, hasRawRules := inputs["rules"]
+	var rawRules []map[string]any
+	if hasRawRules && rawRulesVal != nil {
+		rawRules, err = parseRawRulesetRules(operation, rawRulesVal)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if isCreate || (hasRawRules && rawRulesVal != nil) {
+		convRules := buildRulesetRules(inputs)
+		reqBody["rules"] = mergeRulesetRules(convRules, rawRules)
+	}
+
+	return reqBody, nil
+}
+
+func buildRulesetConditions(operation string, inputs map[string]any, target string, isCreate bool) (map[string]any, error) {
+	includeRefs, err := extractStrictStringSlice(inputs, operation, "include_refs")
+	if err != nil {
+		return nil, err
+	}
+	excludeRefs, err := extractStrictStringSlice(inputs, operation, "exclude_refs")
+	if err != nil {
+		return nil, err
+	}
+	excludeRefsOrEmpty := excludeRefs
+	if excludeRefsOrEmpty == nil {
+		excludeRefsOrEmpty = []string{}
+	}
+
+	rawCond, hasCond := inputs["conditions"]
+	if hasCond && rawCond != nil {
+		condMap, ok := rawCond.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("%s: 'conditions' must be an object, got %T", operation, rawCond)
+		}
+		condCopy := make(map[string]any, len(condMap)+1)
+		for k, v := range condMap {
+			condCopy[k] = v
+		}
+		if _, hasRefName := condCopy["ref_name"]; !hasRefName {
+			if len(includeRefs) > 0 {
+				condCopy["ref_name"] = map[string]any{
+					"include": includeRefs,
+					"exclude": excludeRefsOrEmpty,
+				}
+			} else if len(excludeRefs) > 0 {
+				return nil, fmt.Errorf("%s: 'include_refs' is required when 'exclude_refs' is set", operation)
+			}
+		}
+		if len(condCopy) == 0 && isCreate && target != "push" {
+			return nil, requiredInputError(operation, "include_refs", inputs, `e.g. ["refs/heads/main"], or provide 'conditions'`)
+		}
+		if len(condCopy) == 0 {
+			return nil, nil
+		}
+		return condCopy, nil
+	}
+
+	if len(includeRefs) > 0 {
+		return map[string]any{
+			"ref_name": map[string]any{
+				"include": includeRefs,
+				"exclude": excludeRefsOrEmpty,
+			},
+		}, nil
+	}
+
+	if len(excludeRefs) > 0 {
+		return nil, fmt.Errorf("%s: 'include_refs' is required when 'exclude_refs' is set", operation)
+	}
+	if isCreate && target != "push" {
+		return nil, requiredInputError(operation, "include_refs", inputs, `e.g. ["refs/heads/main"], or provide 'conditions'`)
+	}
+	return nil, nil
+}
+
+func parseBypassActors(operation string, rawActors any) ([]map[string]any, error) {
+	items, err := normalizeObjectSlice(operation, "bypass_actors", rawActors)
+	if err != nil {
+		return nil, err
+	}
+	actors := make([]map[string]any, 0, len(items))
+	for i, m := range items {
+		rawActorType, hasType := m["actor_type"]
+		if !hasType || rawActorType == nil {
+			return nil, fmt.Errorf("%s: bypass_actors[%d].actor_type is required", operation, i)
+		}
+		actorType, ok := rawActorType.(string)
+		if !ok {
+			return nil, fmt.Errorf("%s: bypass_actors[%d].actor_type must be a string, got %T", operation, i, rawActorType)
+		}
+		actorType = strings.TrimSpace(actorType)
+		switch actorType {
+		case "Integration", "OrganizationAdmin", "RepositoryRole", "Team", "User", "DeployKey", "EnterpriseOwner", "EnterpriseRole":
+		default:
+			return nil, fmt.Errorf("%s: bypass_actors[%d].actor_type %q is invalid", operation, i, actorType)
+		}
+
+		actorCopy := make(map[string]any, len(m))
+		for k, v := range m {
+			actorCopy[k] = v
+		}
+		actorCopy["actor_type"] = actorType
+
+		if rawActorID, hasID := m["actor_id"]; hasID {
+			if rawActorID == nil {
+				actorCopy["actor_id"] = nil
+			} else {
+				actorID, ok := getIntInput(m, "actor_id")
+				if !ok || actorID < 1 {
+					return nil, fmt.Errorf("%s: bypass_actors[%d].actor_id must be an integer >= 1", operation, i)
+				}
+				actorCopy["actor_id"] = actorID
+			}
+		}
+
+		if rawMode, hasMode := m["bypass_mode"]; hasMode && rawMode != nil {
+			mode, ok := rawMode.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s: bypass_actors[%d].bypass_mode must be a string, got %T", operation, i, rawMode)
+			}
+			mode = strings.TrimSpace(mode)
+			switch mode {
+			case "always", "pull_request", "exempt":
+			default:
+				return nil, fmt.Errorf("%s: bypass_actors[%d].bypass_mode %q is invalid: must be one of always, pull_request, exempt", operation, i, mode)
+			}
+			actorCopy["bypass_mode"] = mode
+		}
+
+		actors = append(actors, actorCopy)
+	}
+	return actors, nil
+}
+
+func parseRawRulesetRules(operation string, rawRules any) ([]map[string]any, error) {
+	items, err := normalizeObjectSlice(operation, "rules", rawRules)
+	if err != nil {
+		return nil, err
+	}
+	rules := make([]map[string]any, 0, len(items))
+	for i, m := range items {
+		rawType, hasType := m["type"]
+		if !hasType || rawType == nil {
+			return nil, fmt.Errorf("%s: rules[%d].type is required", operation, i)
+		}
+		ruleType, ok := rawType.(string)
+		if !ok || strings.TrimSpace(ruleType) == "" {
+			return nil, fmt.Errorf("%s: rules[%d].type must be a non-empty string", operation, i)
+		}
+		ruleCopy := make(map[string]any, len(m))
+		for k, v := range m {
+			ruleCopy[k] = v
+		}
+		ruleCopy["type"] = strings.TrimSpace(ruleType)
+
+		if rawParams, hasParams := m["parameters"]; hasParams && rawParams != nil {
+			params, ok := rawParams.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s: rules[%d].parameters must be an object, got %T", operation, i, rawParams)
+			}
+			ruleCopy["parameters"] = params
+		}
+		rules = append(rules, ruleCopy)
+	}
+	return rules, nil
+}
+
+func normalizeObjectSlice(operation, field string, raw any) ([]map[string]any, error) {
+	switch typed := raw.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for i, item := range typed {
+			m, ok := item.(map[string]any)
+			if !ok || m == nil {
+				return nil, fmt.Errorf("%s: %s[%d] must be a non-null object, got %T", operation, field, i, item)
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	case []map[string]any:
+		out := make([]map[string]any, 0, len(typed))
+		for i, m := range typed {
+			if m == nil {
+				return nil, fmt.Errorf("%s: %s[%d] must be a non-null object", operation, field, i)
+			}
+			out = append(out, m)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%s: '%s' must be an array of objects, got %T", operation, field, raw)
+	}
+}
+
+func hasConvenienceRuleInputs(inputs map[string]any) bool {
+	for _, key := range []string{
+		"required_status_checks_contexts",
+		"required_approving_review_count",
+		"requires_commit_signatures",
+		"required_linear_history",
+		"allow_force_pushes",
+		"allow_deletions",
+	} {
+		if val, exists := inputs[key]; exists && val != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeRulesetRules(convRules, rawRules []map[string]any) []map[string]any {
+	if len(rawRules) == 0 {
+		return convRules
+	}
+	rawTypes := make(map[string]bool, len(rawRules))
+	for _, rr := range rawRules {
+		if rt, ok := rr["type"].(string); ok {
+			rawTypes[rt] = true
+		}
+	}
+	combined := make([]map[string]any, 0, len(convRules)+len(rawRules))
+	for _, cr := range convRules {
+		if ct, ok := cr["type"].(string); ok && rawTypes[ct] {
+			continue
+		}
+		combined = append(combined, cr)
+	}
+	combined = append(combined, rawRules...)
+	return combined
 }
 
 // buildRulesetRules converts flat input fields into the GitHub Rulesets rules array.
@@ -419,7 +1244,7 @@ func buildRulesetRules(inputs map[string]any) []map[string]any {
 	rules := make([]map[string]any, 0)
 
 	// Required status checks
-	if contexts := getStringSliceInput(inputs, "required_status_checks_contexts"); len(contexts) > 0 {
+	if contexts, err := extractStrictStringSlice(inputs, "buildRulesetRules", "required_status_checks_contexts"); err == nil && len(contexts) > 0 {
 		checks := make([]map[string]any, 0, len(contexts))
 		for _, name := range contexts {
 			checks = append(checks, map[string]any{"context": name})
@@ -483,8 +1308,16 @@ func buildRulesetRules(inputs map[string]any) []map[string]any {
 // Vulnerability alerts have no GraphQL mutation — REST only.
 
 func (p *Provider) executeEnableVulnerabilityAlerts(ctx context.Context, client *httpc.Client, apiBase, owner, repo string) (*sdkprovider.Output, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/vulnerability-alerts", apiBase, owner, repo)
-	_, err := p.doRESTRequest(ctx, client, http.MethodPut, url, nil)
+	escapedOwner, err := escapePathSegment("enable_vulnerability_alerts", "owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	escapedRepo, err := escapePathSegment("enable_vulnerability_alerts", "repo", repo)
+	if err != nil {
+		return nil, err
+	}
+	restURL := fmt.Sprintf("%s/repos/%s/%s/vulnerability-alerts", apiBase, escapedOwner, escapedRepo)
+	_, err = p.doRESTRequest(ctx, client, http.MethodPut, restURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -499,8 +1332,16 @@ func (p *Provider) executeEnableVulnerabilityAlerts(ctx context.Context, client 
 // Automated security fixes have no GraphQL mutation — REST only.
 
 func (p *Provider) executeEnableAutomatedSecurityFixes(ctx context.Context, client *httpc.Client, apiBase, owner, repo string) (*sdkprovider.Output, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/automated-security-fixes", apiBase, owner, repo)
-	_, err := p.doRESTRequest(ctx, client, http.MethodPut, url, nil)
+	escapedOwner, err := escapePathSegment("enable_automated_security_fixes", "owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	escapedRepo, err := escapePathSegment("enable_automated_security_fixes", "repo", repo)
+	if err != nil {
+		return nil, err
+	}
+	restURL := fmt.Sprintf("%s/repos/%s/%s/automated-security-fixes", apiBase, escapedOwner, escapedRepo)
+	_, err = p.doRESTRequest(ctx, client, http.MethodPut, restURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -510,54 +1351,147 @@ func (p *Provider) executeEnableAutomatedSecurityFixes(ctx context.Context, clie
 	}), nil
 }
 
+// ─── Enable Private Vulnerability Reporting (REST) ───────────────────────────
+//
+// Private vulnerability reporting has no GraphQL mutation — REST only.
+
+func (p *Provider) executeEnablePrivateVulnerabilityReporting(ctx context.Context, client *httpc.Client, apiBase, owner, repo string) (*sdkprovider.Output, error) {
+	escapedOwner, err := escapePathSegment("enable_private_vulnerability_reporting", "owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	escapedRepo, err := escapePathSegment("enable_private_vulnerability_reporting", "repo", repo)
+	if err != nil {
+		return nil, err
+	}
+	restURL := fmt.Sprintf("%s/repos/%s/%s/private-vulnerability-reporting", apiBase, escapedOwner, escapedRepo)
+	_, err = p.doRESTRequest(ctx, client, http.MethodPut, restURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("enabling private vulnerability reporting: %w", err)
+	}
+
+	return actionOutput("enable_private_vulnerability_reporting", map[string]any{
+		"enabled": true,
+	}), nil
+}
+
 // ─── Update Repository ───────────────────────────────────────────────────────
 
 func (p *Provider) executeUpdateRepo(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	escapedOwner, err := escapePathSegment("update_repo", "owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	escapedRepo, err := escapePathSegment("update_repo", "repo", repo)
+	if err != nil {
+		return nil, err
+	}
+
 	reqBody := map[string]any{}
 
-	if desc := getStringInput(inputs, "description"); desc != "" {
-		reqBody["description"] = desc
-	}
-	if homepage := getStringInput(inputs, "homepage"); homepage != "" {
-		reqBody["homepage"] = homepage
-	}
-	if visibility := getStringInput(inputs, "visibility"); visibility != "" {
-		reqBody["visibility"] = visibility
-	}
-	if defaultBranch := getStringInput(inputs, "default_branch"); defaultBranch != "" {
-		reqBody["default_branch"] = defaultBranch
-	}
-	if v, ok := getBoolInput(inputs, "has_issues"); ok {
-		reqBody["has_issues"] = v
-	}
-	if v, ok := getBoolInput(inputs, "has_projects"); ok {
-		reqBody["has_projects"] = v
-	}
-	if v, ok := getBoolInput(inputs, "has_wiki"); ok {
-		reqBody["has_wiki"] = v
-	}
-	if v, ok := getBoolInput(inputs, "allow_squash_merge"); ok {
-		reqBody["allow_squash_merge"] = v
-	}
-	if v, ok := getBoolInput(inputs, "allow_merge_commit"); ok {
-		reqBody["allow_merge_commit"] = v
-	}
-	if v, ok := getBoolInput(inputs, "allow_rebase_merge"); ok {
-		reqBody["allow_rebase_merge"] = v
-	}
-	if v, ok := getBoolInput(inputs, "delete_branch_on_merge"); ok {
-		reqBody["delete_branch_on_merge"] = v
-	}
-	if v, ok := getBoolInput(inputs, "archived"); ok {
-		reqBody["archived"] = v
+	for _, strKey := range []string{"description", "homepage", "default_branch"} {
+		val, err := extractOptionalString(inputs, "update_repo", strKey)
+		if err != nil {
+			return nil, err
+		}
+		if val != "" {
+			reqBody[strKey] = val
+		}
 	}
 
-	restURL := fmt.Sprintf("%s/repos/%s/%s", apiBase, owner, repo)
+	visibility, err := extractOptionalTrimmedString(inputs, "update_repo", "visibility")
+	if err != nil {
+		return nil, err
+	}
+	if visibility != "" {
+		vis := strings.ToLower(visibility)
+		switch vis {
+		case "public", "private", "internal":
+		default:
+			return nil, fmt.Errorf("update_repo: invalid 'visibility' %q: must be one of public, private, internal", visibility)
+		}
+		reqBody["visibility"] = vis
+	}
+
+	for _, boolKey := range []string{
+		"has_issues",
+		"has_projects",
+		"has_wiki",
+		"has_discussions",
+		"allow_squash_merge",
+		"allow_merge_commit",
+		"allow_rebase_merge",
+		"allow_auto_merge",
+		"allow_update_branch",
+		"delete_branch_on_merge",
+		"web_commit_signoff_required",
+		"archived",
+	} {
+		v, ok, err := extractOptionalBool(inputs, "update_repo", boolKey)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			reqBody[boolKey] = v
+		}
+	}
+
+	squashTitle, err := extractOptionalTrimmedString(inputs, "update_repo", "squash_merge_commit_title")
+	if err != nil {
+		return nil, err
+	}
+	if squashTitle != "" {
+		upperTitle := strings.ToUpper(squashTitle)
+		switch upperTitle {
+		case "PR_TITLE", "COMMIT_OR_PR_TITLE":
+		default:
+			return nil, fmt.Errorf("update_repo: invalid 'squash_merge_commit_title' %q: must be one of PR_TITLE, COMMIT_OR_PR_TITLE", squashTitle)
+		}
+		reqBody["squash_merge_commit_title"] = upperTitle
+	}
+
+	squashMessage, err := extractOptionalTrimmedString(inputs, "update_repo", "squash_merge_commit_message")
+	if err != nil {
+		return nil, err
+	}
+	if squashMessage != "" {
+		upperMessage := strings.ToUpper(squashMessage)
+		switch upperMessage {
+		case "PR_BODY", "COMMIT_MESSAGES", "BLANK":
+		default:
+			return nil, fmt.Errorf("update_repo: invalid 'squash_merge_commit_message' %q: must be one of PR_BODY, COMMIT_MESSAGES, BLANK", squashMessage)
+		}
+		reqBody["squash_merge_commit_message"] = upperMessage
+	}
+
+	securityAndAnalysis := map[string]any{}
+	if v, ok, err := extractOptionalBool(inputs, "update_repo", "secret_scanning"); err != nil {
+		return nil, err
+	} else if ok {
+		securityAndAnalysis["secret_scanning"] = map[string]any{"status": enabledDisabledStatus(v)}
+	}
+	if v, ok, err := extractOptionalBool(inputs, "update_repo", "secret_scanning_push_protection"); err != nil {
+		return nil, err
+	} else if ok {
+		securityAndAnalysis["secret_scanning_push_protection"] = map[string]any{"status": enabledDisabledStatus(v)}
+	}
+	if len(securityAndAnalysis) > 0 {
+		reqBody["security_and_analysis"] = securityAndAnalysis
+	}
+
+	restURL := fmt.Sprintf("%s/repos/%s/%s", apiBase, escapedOwner, escapedRepo)
 	result, err := p.doRESTRequest(ctx, client, http.MethodPatch, restURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("updating repository: %w", err)
 	}
 	return actionOutput("update_repo", result), nil
+}
+
+func enabledDisabledStatus(enabled bool) string {
+	if enabled {
+		return "enabled"
+	}
+	return "disabled"
 }
 
 // ─── List Topics ─────────────────────────────────────────────────────────────

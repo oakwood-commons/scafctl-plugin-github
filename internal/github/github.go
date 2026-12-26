@@ -96,8 +96,9 @@ var allOperations = []string{
 	// Release write operations (REST)
 	"create_release", "update_release", "delete_release",
 	// Repository management operations (GraphQL + REST)
-	"create_repo", "update_repo", "create_ruleset",
-	"enable_vulnerability_alerts", "enable_automated_security_fixes",
+	"create_repo", "update_repo",
+	"list_rulesets", "get_ruleset", "create_ruleset", "update_ruleset", "delete_ruleset", "create_or_update_ruleset",
+	"enable_vulnerability_alerts", "enable_automated_security_fixes", "enable_private_vulnerability_reporting",
 	// Label operations (REST)
 	"list_labels", "create_label", "update_label", "delete_label",
 	"add_labels_to_issue", "remove_label_from_issue",
@@ -140,6 +141,8 @@ var readOperations = map[string]bool{
 	"list_pr_reviews":     true,
 	"list_check_runs":     true, "get_workflow_run": true, "get_job_logs": true,
 	"list_commit_pulls":      true,
+	"list_rulesets":          true,
+	"get_ruleset":            true,
 	"list_labels":            true,
 	"list_milestones":        true,
 	"list_reactions":         true,
@@ -173,6 +176,9 @@ type Provider struct {
 	clientMu sync.Mutex
 	// client can be overridden for testing via WithClient option.
 	client *httpc.Client
+
+	// rulesetLocks serializes per-ruleset read-modify-write updates across concurrent Execute calls.
+	rulesetLocks sync.Map
 
 	// allowPrivateIPs is set by ConfigureProvider from host settings.
 	allowPrivateIPs bool
@@ -304,8 +310,9 @@ func newProvider(opts ...Option) *Provider {
 				// Release mutations
 				"create_release", "update_release", "delete_release",
 				// Repository management
-				"create_repo", "update_repo", "create_ruleset",
-				"enable_vulnerability_alerts", "enable_automated_security_fixes",
+				"create_repo", "update_repo",
+				"create_ruleset", "update_ruleset", "delete_ruleset", "create_or_update_ruleset",
+				"enable_vulnerability_alerts", "enable_automated_security_fixes", "enable_private_vulnerability_reporting",
 				// Label mutations
 				"create_label", "update_label", "delete_label",
 				"add_labels_to_issue", "remove_label_from_issue",
@@ -666,12 +673,24 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 		result, err = p.executeCreateRepo(ctx, client, apiBase, inputs)
 	case "update_repo":
 		result, err = p.executeUpdateRepo(ctx, client, apiBase, owner, repo, inputs)
+	case "list_rulesets":
+		result, err = p.executeListRulesets(ctx, client, apiBase, owner, repo, inputs)
+	case "get_ruleset":
+		result, err = p.executeGetRuleset(ctx, client, apiBase, owner, repo, inputs)
 	case "create_ruleset":
 		result, err = p.executeCreateRuleset(ctx, client, apiBase, owner, repo, inputs)
+	case "update_ruleset":
+		result, err = p.executeUpdateRuleset(ctx, client, apiBase, owner, repo, inputs)
+	case "delete_ruleset":
+		result, err = p.executeDeleteRuleset(ctx, client, apiBase, owner, repo, inputs)
+	case "create_or_update_ruleset":
+		result, err = p.executeCreateOrUpdateRuleset(ctx, client, apiBase, owner, repo, inputs)
 	case "enable_vulnerability_alerts":
 		result, err = p.executeEnableVulnerabilityAlerts(ctx, client, apiBase, owner, repo)
 	case "enable_automated_security_fixes":
 		result, err = p.executeEnableAutomatedSecurityFixes(ctx, client, apiBase, owner, repo)
+	case "enable_private_vulnerability_reporting":
+		result, err = p.executeEnablePrivateVulnerabilityReporting(ctx, client, apiBase, owner, repo)
 
 	// --- Label operations (REST) ---
 	case "list_labels":
@@ -1366,20 +1385,21 @@ func buildInputSchema() *jsonschema.Schema {
 			"description": sdkhelper.StringProp("Repository or resource description",
 				sdkhelper.WithMaxLength(1000),
 			),
-			"visibility": sdkhelper.StringProp("Repository visibility for create_repo",
-				sdkhelper.WithEnum("public", "private", "internal"),
-				sdkhelper.WithDefault("private"),
+			"visibility": sdkhelper.StringProp("Repository visibility for create_repo, update_repo, and create_from_template (create_repo defaults to private when omitted; update_repo leaves visibility unchanged when omitted)",
+				sdkhelper.WithEnum("public", "private", "internal", "PUBLIC", "PRIVATE", "INTERNAL"),
 			),
-			"auto_init":    sdkhelper.BoolProp("Initialize repo with a README (uses REST API; GraphQL lacks auto_init support)"),
-			"ruleset_name": sdkhelper.StringProp("Name for the repository ruleset", sdkhelper.WithMaxLength(200)),
-			"target": sdkhelper.StringProp("Ruleset target type",
-				sdkhelper.WithEnum("branch", "tag"),
-				sdkhelper.WithDefault("branch"),
+			"auto_init":    sdkhelper.BoolProp("Initialize repo with a README (uses REST API; GraphQL lacks auto_init support). Note: auto_init and REST Contents API commits are unsigned with personal or OAuth tokens, and GraphQL createCommitOnBranch requires an existing branch HEAD OID; in organizations requiring signed commits, authenticate with a GitHub App installation token, configure a ruleset bypass actor, or set auto_init: false."),
+			"ruleset_id":   rulesetIDSchema(),
+			"ruleset_name": sdkhelper.StringProp("Name for the ruleset", sdkhelper.WithMaxLength(200)),
+			"target": sdkhelper.StringProp("Ruleset target type (create operations default to branch when omitted; update operations leave target unchanged when omitted)",
+				sdkhelper.WithEnum("branch", "tag", "push"),
 			),
-			"enforcement": sdkhelper.StringProp("Ruleset enforcement level",
+			"enforcement": sdkhelper.StringProp("Ruleset enforcement level (create operations default to active when omitted; update operations leave enforcement unchanged when omitted)",
 				sdkhelper.WithEnum("active", "disabled", "evaluate"),
-				sdkhelper.WithDefault("active"),
 			),
+			"conditions":    rulesetConditionsSchema(),
+			"bypass_actors": rulesetBypassActorsSchema(),
+			"rules":         rulesetRulesSchema(),
 			"include_refs": sdkhelper.ArrayProp("Ref patterns to include",
 				sdkhelper.WithItems(sdkhelper.StringProp("Ref pattern")),
 				sdkhelper.WithMaxItems(100),
@@ -1406,6 +1426,7 @@ func buildInputSchema() *jsonschema.Schema {
 			"new_label_name":    sdkhelper.StringProp("New name when renaming a label (update_label)", sdkhelper.WithMaxLength(200)),
 			"color":             sdkhelper.StringProp("Hex color code for labels (without #)", sdkhelper.WithPattern("^[0-9a-fA-F]{6}$"), sdkhelper.WithExample("00ff00")),
 			"label_description": sdkhelper.StringProp("Description for a label", sdkhelper.WithMaxLength(1000)),
+			"upsert":            sdkhelper.BoolProp("Update existing label via PATCH when creation returns HTTP 422 (for create_label)", sdkhelper.WithDefault(false)),
 
 			// --- Milestone fields ---
 			"milestone_number": sdkhelper.IntProp("Milestone number for update/delete operations", sdkhelper.WithMinimum(1)),
@@ -1464,16 +1485,28 @@ func buildInputSchema() *jsonschema.Schema {
 			),
 
 			// --- Repo settings fields ---
-			"homepage":               sdkhelper.StringProp("Repository homepage URL", sdkhelper.WithFormat("uri")),
-			"default_branch":         sdkhelper.StringProp("Default branch name", sdkhelper.WithMaxLength(200)),
-			"has_issues":             sdkhelper.BoolProp("Enable issues feature"),
-			"has_projects":           sdkhelper.BoolProp("Enable projects feature"),
-			"has_wiki":               sdkhelper.BoolProp("Enable wiki feature"),
-			"allow_squash_merge":     sdkhelper.BoolProp("Allow squash merging"),
-			"allow_merge_commit":     sdkhelper.BoolProp("Allow merge commits"),
-			"allow_rebase_merge":     sdkhelper.BoolProp("Allow rebase merging"),
-			"delete_branch_on_merge": sdkhelper.BoolProp("Automatically delete head branches after merge"),
-			"archived":               sdkhelper.BoolProp("Archive the repository"),
+			"homepage":                    sdkhelper.StringProp("Repository homepage URL", sdkhelper.WithFormat("uri")),
+			"default_branch":              sdkhelper.StringProp("Default branch name", sdkhelper.WithMaxLength(200)),
+			"has_issues":                  sdkhelper.BoolProp("Enable issues feature"),
+			"has_projects":                sdkhelper.BoolProp("Enable projects feature"),
+			"has_wiki":                    sdkhelper.BoolProp("Enable wiki feature"),
+			"has_discussions":             sdkhelper.BoolProp("Enable discussions feature"),
+			"allow_squash_merge":          sdkhelper.BoolProp("Allow squash merging"),
+			"allow_merge_commit":          sdkhelper.BoolProp("Allow merge commits"),
+			"allow_rebase_merge":          sdkhelper.BoolProp("Allow rebase merging"),
+			"allow_auto_merge":            sdkhelper.BoolProp("Allow auto-merge on pull requests"),
+			"allow_update_branch":         sdkhelper.BoolProp("Suggest updating pull request branches"),
+			"delete_branch_on_merge":      sdkhelper.BoolProp("Automatically delete head branches after merge"),
+			"web_commit_signoff_required": sdkhelper.BoolProp("Require contributors to sign off on web-based commits"),
+			"squash_merge_commit_title": sdkhelper.StringProp("Default commit title for squash merges",
+				sdkhelper.WithEnum("PR_TITLE", "COMMIT_OR_PR_TITLE"),
+			),
+			"squash_merge_commit_message": sdkhelper.StringProp("Default commit message for squash merges",
+				sdkhelper.WithEnum("PR_BODY", "COMMIT_MESSAGES", "BLANK"),
+			),
+			"secret_scanning":                 sdkhelper.BoolProp("Enable or disable secret scanning (update_repo)"),
+			"secret_scanning_push_protection": sdkhelper.BoolProp("Enable or disable secret scanning push protection (update_repo)"),
+			"archived":                        sdkhelper.BoolProp("Archive the repository"),
 			"topics": sdkhelper.ArrayProp("Repository topics/tags",
 				sdkhelper.WithItems(sdkhelper.StringProp("Topic name")),
 				sdkhelper.WithMaxItems(20),
@@ -1686,6 +1719,51 @@ repo: service-repo
 job_id: 123456789
 tail_lines: 200
 auth_profile: secondary`,
+		},
+		{
+			Name:        "Update repository governance and security settings",
+			Description: "Update visibility, discussions, merge queue, squash formatting, and secret scanning settings",
+			YAML: `operation: update_repo
+owner: my-org
+repo: my-repo
+visibility: internal
+has_discussions: true
+allow_auto_merge: true
+squash_merge_commit_title: PR_TITLE
+squash_merge_commit_message: PR_BODY
+secret_scanning: true
+secret_scanning_push_protection: true`,
+		},
+		{
+			Name:        "Create or update a repository ruleset",
+			Description: "Idempotently create or update a repository ruleset with conditions, bypass actors, and rules",
+			YAML: `operation: create_or_update_ruleset
+owner: my-org
+repo: my-repo
+ruleset_name: main-protection
+target: branch
+enforcement: active
+conditions:
+  ref_name:
+    include: ["refs/heads/main"]
+    exclude: []
+bypass_actors:
+  - actor_id: 5
+    actor_type: RepositoryRole
+    bypass_mode: always
+required_approving_review_count: 1
+requires_commit_signatures: true`,
+		},
+		{
+			Name:        "Idempotently create or update a label",
+			Description: "Create a label or update its color and description if it already exists",
+			YAML: `operation: create_label
+owner: my-org
+repo: my-repo
+label_name: triage
+color: "0e8a16"
+label_description: "Needs triage"
+upsert: true`,
 		},
 		{
 			Name:        "Save state and open a pull request",

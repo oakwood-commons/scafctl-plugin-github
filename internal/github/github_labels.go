@@ -5,19 +5,35 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 
 	"github.com/oakwood-commons/httpc"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
 )
 
+func escapeOwnerRepo(operation, owner, repo string) (string, string, error) {
+	escapedOwner, err := escapePathSegment(operation, "owner", owner)
+	if err != nil {
+		return "", "", err
+	}
+	escapedRepo, err := escapePathSegment(operation, "repo", repo)
+	if err != nil {
+		return "", "", err
+	}
+	return escapedOwner, escapedRepo, nil
+}
+
 // ─── List Labels ─────────────────────────────────────────────────────────────
 
 func (p *Provider) executeListLabels(ctx context.Context, client *httpc.Client, apiBase, owner, repo string, inputs map[string]any) (*sdkprovider.Output, error) {
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("list_labels", owner, repo)
+	if err != nil {
+		return nil, err
+	}
 	perPage := getPerPage(inputs)
-	restURL := fmt.Sprintf("%s/repos/%s/%s/labels?per_page=%d", apiBase, owner, repo, perPage)
+	restURL := fmt.Sprintf("%s/repos/%s/%s/labels?per_page=%d", apiBase, escapedOwner, escapedRepo, perPage)
 	result, err := p.doRESTRequest(ctx, client, http.MethodGet, restURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("listing labels: %w", err)
@@ -33,19 +49,63 @@ func (p *Provider) executeCreateLabel(ctx context.Context, client *httpc.Client,
 		return nil, requiredInputError("create_label", "label_name", inputs, "")
 	}
 
+	upsert, _, err := extractOptionalBool(inputs, "create_label", "upsert")
+	if err != nil {
+		return nil, err
+	}
+	color, err := extractOptionalString(inputs, "create_label", "color")
+	if err != nil {
+		return nil, err
+	}
+	desc, err := extractOptionalString(inputs, "create_label", "label_description")
+	if err != nil {
+		return nil, err
+	}
+	rawDesc, hasDesc := inputs["label_description"]
+	descProvided := hasDesc && rawDesc != nil
+
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("create_label", owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	escapedName, err := escapePathSegment("create_label", "label_name", name)
+	if err != nil {
+		return nil, err
+	}
+
 	reqBody := map[string]any{
 		"name": name,
 	}
-	if color := getStringInput(inputs, "color"); color != "" {
+	if color != "" {
 		reqBody["color"] = color
 	}
-	if desc := getStringInput(inputs, "label_description"); desc != "" {
+	if desc != "" {
 		reqBody["description"] = desc
 	}
 
-	restURL := fmt.Sprintf("%s/repos/%s/%s/labels", apiBase, owner, repo)
+	restURL := fmt.Sprintf("%s/repos/%s/%s/labels", apiBase, escapedOwner, escapedRepo)
 	result, err := p.doRESTRequest(ctx, client, http.MethodPost, restURL, reqBody)
 	if err != nil {
+		var re *restError
+		if upsert && errors.As(err, &re) && re.StatusCode == http.StatusUnprocessableEntity {
+			patchBody := map[string]any{}
+			if color != "" {
+				patchBody["color"] = color
+			}
+			if descProvided {
+				patchBody["description"] = desc
+			}
+			patchURL := fmt.Sprintf("%s/repos/%s/%s/labels/%s", apiBase, escapedOwner, escapedRepo, escapedName)
+			patchResult, patchErr := p.doRESTRequest(ctx, client, http.MethodPatch, patchURL, patchBody)
+			if patchErr != nil {
+				var patchRE *restError
+				if errors.As(patchErr, &patchRE) && patchRE.StatusCode == http.StatusNotFound {
+					return nil, fmt.Errorf("creating label failed (%w); updating existing label failed (%w)", err, patchErr)
+				}
+				return nil, fmt.Errorf("updating existing label (%w) after create failed (%w)", patchErr, err)
+			}
+			return actionOutput("create_label", patchResult), nil
+		}
 		return nil, fmt.Errorf("creating label: %w", err)
 	}
 	return actionOutput("create_label", result), nil
@@ -59,18 +119,46 @@ func (p *Provider) executeUpdateLabel(ctx context.Context, client *httpc.Client,
 		return nil, requiredInputError("update_label", "label_name", inputs, "")
 	}
 
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("update_label", owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	escapedName, err := escapePathSegment("update_label", "label_name", name)
+	if err != nil {
+		return nil, err
+	}
+
+	newName, err := extractOptionalString(inputs, "update_label", "new_label_name")
+	if err != nil {
+		return nil, err
+	}
+	if newName != "" {
+		if _, err := escapePathSegment("update_label", "new_label_name", newName); err != nil {
+			return nil, err
+		}
+	}
+	color, err := extractOptionalString(inputs, "update_label", "color")
+	if err != nil {
+		return nil, err
+	}
+	desc, err := extractOptionalString(inputs, "update_label", "label_description")
+	if err != nil {
+		return nil, err
+	}
+	rawDesc, hasDesc := inputs["label_description"]
+
 	reqBody := map[string]any{}
-	if newName := getStringInput(inputs, "new_label_name"); newName != "" {
+	if newName != "" {
 		reqBody["new_name"] = newName
 	}
-	if color := getStringInput(inputs, "color"); color != "" {
+	if color != "" {
 		reqBody["color"] = color
 	}
-	if desc := getStringInput(inputs, "label_description"); desc != "" {
+	if hasDesc && rawDesc != nil {
 		reqBody["description"] = desc
 	}
 
-	restURL := fmt.Sprintf("%s/repos/%s/%s/labels/%s", apiBase, owner, repo, url.PathEscape(name))
+	restURL := fmt.Sprintf("%s/repos/%s/%s/labels/%s", apiBase, escapedOwner, escapedRepo, escapedName)
 	result, err := p.doRESTRequest(ctx, client, http.MethodPatch, restURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("updating label: %w", err)
@@ -86,7 +174,16 @@ func (p *Provider) executeDeleteLabel(ctx context.Context, client *httpc.Client,
 		return nil, requiredInputError("delete_label", "label_name", inputs, "")
 	}
 
-	restURL := fmt.Sprintf("%s/repos/%s/%s/labels/%s", apiBase, owner, repo, url.PathEscape(name))
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("delete_label", owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	escapedName, err := escapePathSegment("delete_label", "label_name", name)
+	if err != nil {
+		return nil, err
+	}
+
+	restURL := fmt.Sprintf("%s/repos/%s/%s/labels/%s", apiBase, escapedOwner, escapedRepo, escapedName)
 	result, err := p.doRESTRequest(ctx, client, http.MethodDelete, restURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("deleting label: %w", err)
@@ -106,10 +203,15 @@ func (p *Provider) executeAddLabelsToIssue(ctx context.Context, client *httpc.Cl
 		return nil, requiredInputError("add_labels_to_issue", "labels", inputs, "")
 	}
 
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("add_labels_to_issue", owner, repo)
+	if err != nil {
+		return nil, err
+	}
+
 	reqBody := map[string]any{
 		"labels": labels,
 	}
-	restURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", apiBase, owner, repo, number)
+	restURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels", apiBase, escapedOwner, escapedRepo, number)
 	result, err := p.doRESTRequest(ctx, client, http.MethodPost, restURL, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("adding labels to issue: %w", err)
@@ -129,7 +231,16 @@ func (p *Provider) executeRemoveLabelFromIssue(ctx context.Context, client *http
 		return nil, requiredInputError("remove_label_from_issue", "label_name", inputs, "")
 	}
 
-	restURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels/%s", apiBase, owner, repo, number, url.PathEscape(labelName))
+	escapedOwner, escapedRepo, err := escapeOwnerRepo("remove_label_from_issue", owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	escapedName, err := escapePathSegment("remove_label_from_issue", "label_name", labelName)
+	if err != nil {
+		return nil, err
+	}
+
+	restURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels/%s", apiBase, escapedOwner, escapedRepo, number, escapedName)
 	result, err := p.doRESTRequest(ctx, client, http.MethodDelete, restURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("removing label from issue: %w", err)
