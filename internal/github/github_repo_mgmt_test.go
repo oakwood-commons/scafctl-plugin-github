@@ -2617,3 +2617,1225 @@ func extractGQLOperation(query string) string {
 	}
 	return "unknown"
 }
+
+// ─── Extended update_repo & Security Settings Tests ─────────────────────────
+
+func TestProvider_Execute_UpdateRepo_ExtendedFields(t *testing.T) {
+	t.Parallel()
+
+	var capturedPath string
+	var capturedBody map[string]any
+	p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPatch, r.Method)
+		capturedPath = r.URL.EscapedPath()
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"full_name": "my org/my.repo"})
+	})
+
+	output, err := p.execute(context.Background(), map[string]any{
+		"operation":                       "update_repo",
+		"owner":                           "my org",
+		"repo":                            "my.repo",
+		"api_base":                        baseURL,
+		"visibility":                      " INTERNAL ",
+		"has_discussions":                 true,
+		"allow_auto_merge":                true,
+		"allow_update_branch":             false,
+		"web_commit_signoff_required":     true,
+		"squash_merge_commit_title":       "PR_TITLE",
+		"squash_merge_commit_message":     "PR_BODY",
+		"secret_scanning":                 true,
+		"secret_scanning_push_protection": false,
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "/repos/my%20org/my.repo", capturedPath)
+	assert.Equal(t, true, output.Data.(map[string]any)["success"])
+	assert.Equal(t, "internal", capturedBody["visibility"])
+	assert.Equal(t, true, capturedBody["has_discussions"])
+	assert.Equal(t, true, capturedBody["allow_auto_merge"])
+	assert.Equal(t, false, capturedBody["allow_update_branch"])
+	assert.Equal(t, true, capturedBody["web_commit_signoff_required"])
+	assert.Equal(t, "PR_TITLE", capturedBody["squash_merge_commit_title"])
+	assert.Equal(t, "PR_BODY", capturedBody["squash_merge_commit_message"])
+
+	secAnalysis, ok := capturedBody["security_and_analysis"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, map[string]any{"status": "enabled"}, secAnalysis["secret_scanning"])
+	assert.Equal(t, map[string]any{"status": "disabled"}, secAnalysis["secret_scanning_push_protection"])
+}
+
+func TestProvider_Execute_UpdateRepo_PartialSecurityAndDefaults(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single security_and_analysis toggle omits unset toggle", func(t *testing.T) {
+		t.Parallel()
+
+		var capturedBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "repo"})
+		})
+
+		_, err := p.execute(context.Background(), map[string]any{
+			"operation":       "update_repo",
+			"owner":           "org",
+			"repo":            "repo",
+			"api_base":        baseURL,
+			"secret_scanning": false,
+		})
+		require.NoError(t, err)
+		secAnalysis, ok := capturedBody["security_and_analysis"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, map[string]any{"status": "disabled"}, secAnalysis["secret_scanning"])
+		assert.NotContains(t, secAnalysis, "secret_scanning_push_protection")
+	})
+
+	t.Run("omitted update_repo fields are not defaulted by schema", func(t *testing.T) {
+		t.Parallel()
+
+		var capturedBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "repo"})
+		})
+
+		schema := p.Descriptor().Schema
+		for _, prop := range []string{
+			"visibility",
+			"target",
+			"enforcement",
+			"has_discussions",
+			"allow_auto_merge",
+			"allow_update_branch",
+			"web_commit_signoff_required",
+			"squash_merge_commit_title",
+			"squash_merge_commit_message",
+			"secret_scanning",
+			"secret_scanning_push_protection",
+		} {
+			require.Contains(t, schema.Properties, prop)
+			assert.Nil(t, schema.Properties[prop].Default, "shared property %s must not declare a schema default", prop)
+		}
+
+		// Simulate host-side default resolution before calling execute on update_repo.
+		resolved := map[string]any{
+			"operation":   "update_repo",
+			"owner":       "org",
+			"repo":        "repo",
+			"api_base":    baseURL,
+			"description": "only description",
+		}
+		for propName, propSchema := range schema.Properties {
+			if _, provided := resolved[propName]; !provided && propSchema != nil && propSchema.Default != nil {
+				var defaultVal any
+				require.NoError(t, json.Unmarshal(propSchema.Default, &defaultVal))
+				resolved[propName] = defaultVal
+			}
+		}
+
+		_, err := p.execute(context.Background(), resolved)
+		require.NoError(t, err)
+		assert.NotContains(t, capturedBody, "visibility")
+		assert.NotContains(t, capturedBody, "security_and_analysis")
+		assert.NotContains(t, capturedBody, "has_discussions")
+		assert.NotContains(t, capturedBody, "squash_merge_commit_title")
+	})
+
+	t.Run("invalid update_repo enums, mistyped fields, and dot segments fail without network calls", func(t *testing.T) {
+		t.Parallel()
+
+		var calls atomic.Int32
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+
+		cases := []struct {
+			name    string
+			inputs  map[string]any
+			wantErr string
+		}{
+			{
+				name:    "invalid visibility",
+				inputs:  map[string]any{"visibility": "secret"},
+				wantErr: "invalid 'visibility'",
+			},
+			{
+				name:    "invalid squash_merge_commit_title",
+				inputs:  map[string]any{"squash_merge_commit_title": "BAD"},
+				wantErr: "invalid 'squash_merge_commit_title'",
+			},
+			{
+				name:    "invalid squash_merge_commit_message",
+				inputs:  map[string]any{"squash_merge_commit_message": "BAD"},
+				wantErr: "invalid 'squash_merge_commit_message'",
+			},
+			{
+				name:    "non-bool secret_scanning",
+				inputs:  map[string]any{"secret_scanning": "true"},
+				wantErr: "'secret_scanning' must be a boolean",
+			},
+			{
+				name:    "non-bool web_commit_signoff_required",
+				inputs:  map[string]any{"web_commit_signoff_required": "true"},
+				wantErr: "'web_commit_signoff_required' must be a boolean",
+			},
+			{
+				name:    "non-string description",
+				inputs:  map[string]any{"description": 123},
+				wantErr: "'description' must be a string",
+			},
+			{
+				name:    "dot-segment owner",
+				inputs:  map[string]any{"owner": ".."},
+				wantErr: "dot segments are not allowed",
+			},
+			{
+				name:    "dot-segment repo",
+				inputs:  map[string]any{"repo": "."},
+				wantErr: "dot segments are not allowed",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := map[string]any{
+					"operation": "update_repo",
+					"owner":     "org",
+					"repo":      "repo",
+					"api_base":  baseURL,
+				}
+				for k, v := range tc.inputs {
+					in[k] = v
+				}
+				_, err := p.execute(context.Background(), in)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+		assert.Zero(t, calls.Load())
+	})
+}
+
+func TestProvider_Execute_EnablePrivateVulnerabilityReporting(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPut, r.Method)
+			assert.Equal(t, "/repos/test%20org/test-repo/private-vulnerability-reporting", r.URL.EscapedPath())
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		output, err := p.execute(context.Background(), map[string]any{
+			"operation": "enable_private_vulnerability_reporting",
+			"owner":     "test org",
+			"repo":      "test-repo",
+			"api_base":  baseURL,
+		})
+		require.NoError(t, err)
+		data := output.Data.(map[string]any)
+		assert.Equal(t, true, data["success"])
+		assert.Equal(t, true, data["result"].(map[string]any)["enabled"])
+	})
+
+	t.Run("api error", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Forbidden"})
+		})
+
+		_, err := p.execute(context.Background(), map[string]any{
+			"operation": "enable_private_vulnerability_reporting",
+			"owner":     "test-org",
+			"repo":      "test-repo",
+			"api_base":  baseURL,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "enabling private vulnerability reporting")
+	})
+
+	t.Run("dry-run and DescribeWhatIf", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		out, err := p.execute(sdkprovider.WithDryRun(context.Background(), true), map[string]any{
+			"operation": "enable_private_vulnerability_reporting",
+			"owner":     "test-org",
+			"repo":      "test-repo",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, true, out.Data.(map[string]any)["success"])
+
+		whatIf, err := NewPlugin().DescribeWhatIf(context.Background(), ProviderName, map[string]any{
+			"operation": "enable_private_vulnerability_reporting",
+			"owner":     "test-org",
+			"repo":      "test-repo",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Would perform GitHub enable_private_vulnerability_reporting on test-org/test-repo", whatIf)
+	})
+}
+
+// ─── auto_init Signed-Commit Error Wrapping Tests ────────────────────────────
+
+func TestProvider_CreateRepo_AutoInitSignedCommitGuidance(t *testing.T) {
+	t.Parallel()
+
+	for _, statusCode := range []int{http.StatusConflict, http.StatusUnprocessableEntity} {
+		t.Run("initRepoWithReadme wraps HTTP status", func(t *testing.T) {
+			t.Parallel()
+
+			p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/repos/my%20org/my-repo/contents/README.md", r.URL.EscapedPath())
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(statusCode)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Repository rule violations found"})
+			})
+
+			err := p.initRepoWithReadme(context.Background(), p.getClient(), baseURL, "my org/my-repo")
+			require.Error(t, err)
+			var re *restError
+			assert.ErrorAs(t, err, &re)
+			assert.Equal(t, statusCode, re.StatusCode)
+			assert.Contains(t, err.Error(), "GitHub App installation token")
+			assert.Contains(t, err.Error(), "ruleset bypass actor")
+			assert.Contains(t, err.Error(), "auto_init: false")
+		})
+
+		t.Run("executeCreateRepoREST wraps HTTP status when auto_init is true", func(t *testing.T) {
+			t.Parallel()
+
+			p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/orgs/emu%20org/repos", r.URL.EscapedPath())
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(statusCode)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Commit signature required"})
+			})
+
+			_, err := p.executeCreateRepoREST(context.Background(), p.getClient(), baseURL, map[string]any{
+				"owner": "emu org",
+			}, "repo", true)
+			require.Error(t, err)
+			var re *restError
+			assert.ErrorAs(t, err, &re)
+			assert.Equal(t, statusCode, re.StatusCode)
+			assert.Contains(t, err.Error(), "GitHub App installation token")
+			assert.Contains(t, err.Error(), "auto_init: false")
+		})
+	}
+
+	t.Run("executeCreateRepoREST does not wrap when auto_init is false", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Repository creation failed"})
+		})
+
+		_, err := p.executeCreateRepoREST(context.Background(), p.getClient(), baseURL, map[string]any{
+			"owner": "emu-org",
+		}, "repo", false)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "GitHub App installation token")
+	})
+
+	t.Run("executeCreateRepoREST user fallback wraps when auto_init is true", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/orgs/some-user/repos" {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+				return
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Unprocessable Entity"})
+		})
+
+		_, err := p.executeCreateRepoREST(context.Background(), p.getClient(), baseURL, map[string]any{
+			"owner": "some-user",
+		}, "repo", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auto_init: false")
+	})
+}
+
+// ─── Repository Ruleset Lifecycle Tests ──────────────────────────────────────
+
+func TestProvider_Execute_RulesetLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("list_rulesets", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/repos/test%20org/test-repo/rulesets", r.URL.EscapedPath())
+			assert.Equal(t, "50", r.URL.Query().Get("per_page"))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"id": float64(1), "name": "main-protection"},
+			})
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation": "list_rulesets",
+			"owner":     "test org",
+			"repo":      "test-repo",
+			"per_page":  50,
+			"api_base":  baseURL,
+		})
+		require.NoError(t, err)
+		items := out.Data.(map[string]any)["result"].([]any)
+		assert.Len(t, items, 1)
+	})
+
+	t.Run("get_ruleset", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/repos/test-org/test-repo/rulesets/42", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(42), "name": "main-protection"})
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation":  "get_ruleset",
+			"owner":      "test-org",
+			"repo":       "test-repo",
+			"ruleset_id": 42,
+			"api_base":   baseURL,
+		})
+		require.NoError(t, err)
+		res := out.Data.(map[string]any)["result"].(map[string]any)
+		assert.Equal(t, float64(42), res["id"])
+	})
+
+	t.Run("update_ruleset partial and full", func(t *testing.T) {
+		t.Parallel()
+
+		var capturedBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodPut, r.Method)
+			assert.Equal(t, "/repos/test-org/test-repo/rulesets/42", r.URL.Path)
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&capturedBody))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(42), "enforcement": "disabled"})
+		})
+
+		_, err := p.execute(context.Background(), map[string]any{
+			"operation":   "update_ruleset",
+			"owner":       "test-org",
+			"repo":        "test-repo",
+			"ruleset_id":  42,
+			"enforcement": "disabled",
+			"api_base":    baseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "disabled", capturedBody["enforcement"])
+		assert.NotContains(t, capturedBody, "rules")
+		assert.NotContains(t, capturedBody, "conditions")
+		assert.NotContains(t, capturedBody, "bypass_actors")
+
+		// Explicit empty arrays clear bypass_actors and rules on update.
+		_, err = p.execute(context.Background(), map[string]any{
+			"operation":     "update_ruleset",
+			"owner":         "test-org",
+			"repo":          "test-repo",
+			"ruleset_id":    42,
+			"bypass_actors": []any{},
+			"rules":         []any{},
+			"api_base":      baseURL,
+		})
+		require.NoError(t, err)
+		assert.Contains(t, capturedBody, "bypass_actors")
+		assert.Empty(t, capturedBody["bypass_actors"])
+		assert.Contains(t, capturedBody, "rules")
+		assert.Empty(t, capturedBody["rules"])
+	})
+
+	t.Run("convenience-only update preserves unspecified rules and merges pull_request params", func(t *testing.T) {
+		t.Parallel()
+
+		var putBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": float64(42),
+					"rules": []any{
+						map[string]any{"type": "required_signatures"},
+						map[string]any{"type": "non_fast_forward"},
+						map[string]any{"type": "deletion"},
+						map[string]any{"type": "copilot_code_review", "parameters": map[string]any{"review_on_push": false}},
+						map[string]any{
+							"type": "pull_request",
+							"parameters": map[string]any{
+								"required_approving_review_count": 1,
+								"require_code_owner_review":       true,
+							},
+						},
+					},
+				})
+				return
+			}
+			assert.Equal(t, http.MethodPut, r.Method)
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&putBody))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(42)})
+		})
+
+		_, err := p.execute(context.Background(), map[string]any{
+			"operation":                       "update_ruleset",
+			"owner":                           "test-org",
+			"repo":                            "test-repo",
+			"ruleset_id":                      42,
+			"allow_force_pushes":              true,
+			"required_approving_review_count": 2,
+			"api_base":                        baseURL,
+		})
+		require.NoError(t, err)
+
+		rules := putBody["rules"].([]any)
+		byType := map[string]map[string]any{}
+		for _, item := range rules {
+			m := item.(map[string]any)
+			byType[m["type"].(string)] = m
+		}
+		assert.NotContains(t, byType, "non_fast_forward")
+		assert.Contains(t, byType, "required_signatures")
+		assert.Contains(t, byType, "deletion")
+		assert.Contains(t, byType, "copilot_code_review")
+		prParams := byType["pull_request"]["parameters"].(map[string]any)
+		assert.Equal(t, float64(2), prParams["required_approving_review_count"])
+		assert.Equal(t, true, prParams["require_code_owner_review"])
+
+		// Verify create_or_update_ruleset (both by ruleset_id and by ruleset_name)
+		// preserves existing rules while adding/removing convenience rules.
+		for _, mode := range []string{"by_id", "by_name"} {
+			var modePutBody map[string]any
+			mp, mBaseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "per_page=") {
+					_ = json.NewEncoder(w).Encode([]any{
+						map[string]any{"id": float64(42), "name": "main-protection", "source_type": "Repository"},
+					})
+					return
+				}
+				if r.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": float64(42),
+						"rules": []any{
+							map[string]any{"type": "required_signatures"},
+							map[string]any{"type": "required_linear_history"},
+							map[string]any{"type": "deletion"},
+							map[string]any{
+								"type": "required_status_checks",
+								"parameters": map[string]any{
+									"strict_required_status_checks_policy": false,
+									"do_not_enforce_on_create":             true,
+									"required_status_checks": []any{
+										map[string]any{"context": "ci/test", "integration_id": float64(15368)},
+									},
+								},
+							},
+							map[string]any{
+								"type": "pull_request",
+								"parameters": map[string]any{
+									"required_approving_review_count":   1,
+									"require_code_owner_review":         true,
+									"require_last_push_approval":        true,
+									"required_review_thread_resolution": true,
+								},
+							},
+						},
+					})
+					return
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&modePutBody))
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(42)})
+			})
+
+			in := map[string]any{
+				"operation":                       "create_or_update_ruleset",
+				"owner":                           "test-org",
+				"repo":                            "test-repo",
+				"requires_commit_signatures":      false,
+				"required_linear_history":         false,
+				"allow_deletions":                 true,
+				"required_status_checks_contexts": []any{"ci/test", "ci/lint"},
+				"required_approving_review_count": 0,
+				"allow_force_pushes":              false,
+				"api_base":                        mBaseURL,
+			}
+			if mode == "by_id" {
+				in["ruleset_id"] = 42
+			} else {
+				in["ruleset_name"] = "main-protection"
+			}
+			_, err := mp.execute(context.Background(), in)
+			require.NoError(t, err)
+			modeRules := modePutBody["rules"].([]any)
+			modeByType := map[string]map[string]any{}
+			for _, item := range modeRules {
+				m := item.(map[string]any)
+				modeByType[m["type"].(string)] = m
+			}
+			assert.Contains(t, modeByType, "non_fast_forward")
+			assert.NotContains(t, modeByType, "required_signatures")
+			assert.NotContains(t, modeByType, "required_linear_history")
+			assert.NotContains(t, modeByType, "deletion")
+
+			// Zero approvals updates the count while preserving other pull_request protections.
+			prRuleParams := modeByType["pull_request"]["parameters"].(map[string]any)
+			assert.Equal(t, float64(0), prRuleParams["required_approving_review_count"])
+			assert.Equal(t, true, prRuleParams["require_code_owner_review"])
+			assert.Equal(t, true, prRuleParams["require_last_push_approval"])
+			assert.Equal(t, true, prRuleParams["required_review_thread_resolution"])
+
+			// Status check context update preserves strict policy, extra params, and integration_id bindings.
+			scParams := modeByType["required_status_checks"]["parameters"].(map[string]any)
+			assert.Equal(t, false, scParams["strict_required_status_checks_policy"])
+			assert.Equal(t, true, scParams["do_not_enforce_on_create"])
+			checks := scParams["required_status_checks"].([]any)
+			require.Len(t, checks, 2)
+			assert.Equal(t, map[string]any{"context": "ci/test", "integration_id": float64(15368)}, checks[0])
+			assert.Equal(t, map[string]any{"context": "ci/lint"}, checks[1])
+		}
+
+		// Verify GET failure during convenience-rule fetch surfaces an error.
+		ep, eBaseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": "Not Found"})
+		})
+		_, err = ep.execute(context.Background(), map[string]any{
+			"operation":          "update_ruleset",
+			"owner":              "test-org",
+			"repo":               "test-repo",
+			"ruleset_id":         42,
+			"allow_force_pushes": true,
+			"api_base":           eBaseURL,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "fetching existing ruleset")
+	})
+
+	t.Run("concurrent convenience updates to same ruleset serialize without losing protections", func(t *testing.T) {
+		t.Parallel()
+
+		var stateMu sync.Mutex
+		storedRules := []any{}
+		var activeUpdates atomic.Int32
+		var overlapDetected atomic.Bool
+		firstGetStarted := make(chan struct{})
+		releaseFirstGet := make(chan struct{})
+		var getCount atomic.Int32
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet && strings.Contains(r.URL.RawQuery, "per_page=") {
+				_ = json.NewEncoder(w).Encode([]any{
+					map[string]any{"id": float64(42), "name": "main-protection", "source_type": "Repository"},
+				})
+				return
+			}
+			if r.Method == http.MethodGet {
+				n := getCount.Add(1)
+				if activeUpdates.Add(1) > 1 {
+					overlapDetected.Store(true)
+				}
+				if n == 1 {
+					close(firstGetStarted)
+					<-releaseFirstGet
+				}
+				stateMu.Lock()
+				rulesCopy := slices.Clone(storedRules)
+				stateMu.Unlock()
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id":    float64(42),
+					"rules": rulesCopy,
+				})
+				return
+			}
+			assert.Equal(t, http.MethodPut, r.Method)
+			var putBody map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&putBody))
+			stateMu.Lock()
+			if rawRules, ok := putBody["rules"].([]any); ok {
+				storedRules = rawRules
+			}
+			stateMu.Unlock()
+			activeUpdates.Add(-1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(42)})
+		})
+
+		errCh := make(chan error, 2)
+		go func() {
+			_, err := p.execute(context.Background(), map[string]any{
+				"operation":                  "update_ruleset",
+				"owner":                      "Test-Org",
+				"repo":                       "Test-Repo",
+				"ruleset_id":                 42,
+				"requires_commit_signatures": true,
+				"api_base":                   baseURL,
+			})
+			errCh <- err
+		}()
+
+		<-firstGetStarted
+		go func() {
+			_, err := p.execute(context.Background(), map[string]any{
+				"operation":               "create_or_update_ruleset",
+				"owner":                   "test-org",
+				"repo":                    "test-repo",
+				"ruleset_name":            "main-protection",
+				"required_linear_history": true,
+				"api_base":                baseURL,
+			})
+			errCh <- err
+		}()
+
+		// Give the second goroutine a brief moment to hit the lock before releasing the first GET.
+		time.Sleep(10 * time.Millisecond)
+		close(releaseFirstGet)
+
+		require.NoError(t, <-errCh)
+		require.NoError(t, <-errCh)
+		assert.False(t, overlapDetected.Load(), "concurrent GET/merge/PUT sequences on the same ruleset must not overlap")
+
+		stateMu.Lock()
+		finalRules := slices.Clone(storedRules)
+		stateMu.Unlock()
+		finalTypes := make([]string, 0, len(finalRules))
+		for _, item := range finalRules {
+			finalTypes = append(finalTypes, item.(map[string]any)["type"].(string))
+		}
+		assert.ElementsMatch(t, []string{"required_signatures", "required_linear_history"}, finalTypes)
+	})
+
+	t.Run("acquireRulesetLock respects cancelled context", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		unlock, err := p.acquireRulesetLock(context.Background(), "https://api.github.com/repos/o/r/rulesets/42")
+		require.NoError(t, err)
+		defer unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = p.acquireRulesetLock(ctx, "https://api.github.com/repos/o/r/rulesets/42")
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("delete_ruleset", func(t *testing.T) {
+		t.Parallel()
+
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodDelete, r.Method)
+			assert.Equal(t, "/repos/test-org/test-repo/rulesets/42", r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation":  "delete_ruleset",
+			"owner":      "test-org",
+			"repo":       "test-repo",
+			"ruleset_id": 42,
+			"api_base":   baseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, true, out.Data.(map[string]any)["success"])
+	})
+
+	t.Run("get/update/delete require positive ruleset_id", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		for _, op := range []string{"get_ruleset", "update_ruleset", "delete_ruleset"} {
+			_, err := p.execute(context.Background(), map[string]any{
+				"operation": op,
+				"owner":     "o",
+				"repo":      "r",
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "ruleset_id")
+
+			_, err = p.execute(context.Background(), map[string]any{
+				"operation":  op,
+				"owner":      "o",
+				"repo":       "r",
+				"ruleset_id": 0,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "'ruleset_id' must be an integer >= 1")
+		}
+	})
+
+	t.Run("dry-run and DescribeWhatIf for ruleset operations", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		dryCtx := sdkprovider.WithDryRun(context.Background(), true)
+		for _, op := range []string{"list_rulesets", "get_ruleset", "update_ruleset", "delete_ruleset", "create_or_update_ruleset"} {
+			out, err := p.execute(dryCtx, map[string]any{
+				"operation": op,
+				"owner":     "o",
+				"repo":      "r",
+			})
+			require.NoError(t, err)
+			if op == "list_rulesets" || op == "get_ruleset" {
+				assert.Equal(t, op, out.Data.(map[string]any)["result"].(map[string]any)["operation"])
+			} else {
+				assert.Equal(t, true, out.Data.(map[string]any)["success"])
+			}
+
+			whatIf, err := NewPlugin().DescribeWhatIf(context.Background(), ProviderName, map[string]any{
+				"operation": op,
+				"owner":     "o",
+				"repo":      "r",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "Would perform GitHub "+op+" on o/r", whatIf)
+		}
+	})
+}
+
+func TestProvider_Execute_CreateOrUpdateRuleset(t *testing.T) {
+	t.Parallel()
+
+	t.Run("updates directly when ruleset_id is provided", func(t *testing.T) {
+		t.Parallel()
+
+		var methods []string
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			methods = append(methods, r.Method+" "+r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(7), "name": "updated"})
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation":    "create_or_update_ruleset",
+			"owner":        "o",
+			"repo":         "r",
+			"ruleset_id":   7,
+			"ruleset_name": "updated",
+			"api_base":     baseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"PUT /repos/o/r/rulesets/7"}, methods)
+		assert.Equal(t, float64(7), out.Data.(map[string]any)["result"].(map[string]any)["id"])
+	})
+
+	t.Run("finds repo ruleset by name skipping inherited org ruleset and runs PUT", func(t *testing.T) {
+		t.Parallel()
+
+		var requests []string
+		var putBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			requests = append(requests, r.Method+" "+r.URL.RequestURI())
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode([]any{
+					map[string]any{"id": float64(10), "name": "main-protection", "source_type": "Organization"},
+					map[string]any{"id": float64(25), "name": "main-protection", "source_type": "Repository"},
+				})
+				return
+			}
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&putBody))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(25), "name": "main-protection"})
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation":    "create_or_update_ruleset",
+			"owner":        "o",
+			"repo":         "r",
+			"ruleset_name": "main-protection",
+			"enforcement":  "evaluate",
+			"api_base":     baseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"GET /repos/o/r/rulesets?per_page=100&includes_parents=false",
+			"PUT /repos/o/r/rulesets/25",
+		}, requests)
+		assert.Equal(t, "evaluate", putBody["enforcement"])
+		assert.Equal(t, float64(25), out.Data.(map[string]any)["result"].(map[string]any)["id"])
+	})
+
+	t.Run("paginates ruleset lookup and creates via POST when absent", func(t *testing.T) {
+		t.Parallel()
+
+		var getPages []string
+		var postBody map[string]any
+		p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodGet {
+				getPages = append(getPages, r.URL.Query().Get("page"))
+				if r.URL.Query().Get("page") == "" {
+					page1 := make([]any, 0, rulesetLookupPerPage)
+					for i := 1; i <= rulesetLookupPerPage; i++ {
+						page1 = append(page1, map[string]any{"id": float64(i), "name": "other"})
+					}
+					_ = json.NewEncoder(w).Encode(page1)
+					return
+				}
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			assert.Equal(t, http.MethodPost, r.Method)
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&postBody))
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(101), "name": "push-policy"})
+		})
+
+		out, err := p.execute(context.Background(), map[string]any{
+			"operation":    "create_or_update_ruleset",
+			"owner":        "o",
+			"repo":         "r",
+			"ruleset_name": "push-policy",
+			"target":       "push",
+			"rules": []any{
+				map[string]any{"type": "max_file_size", "parameters": map[string]any{"max_file_size": 10}},
+			},
+			"api_base": baseURL,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"", "2"}, getPages)
+		assert.Equal(t, "push", postBody["target"])
+		assert.Equal(t, float64(101), out.Data.(map[string]any)["result"].(map[string]any)["id"])
+	})
+
+	t.Run("missing ruleset_name and ruleset_id fails without network", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		_, err := p.execute(context.Background(), map[string]any{
+			"operation": "create_or_update_ruleset",
+			"owner":     "o",
+			"repo":      "r",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ruleset_name")
+	})
+
+	t.Run("HTTP errors, lookup page overflow, invalid ruleset_id, and wire serialization", func(t *testing.T) {
+		t.Parallel()
+
+		for _, op := range []string{"list_rulesets", "get_ruleset", "update_ruleset", "delete_ruleset"} {
+			t.Run("http error for "+op, func(t *testing.T) {
+				t.Parallel()
+
+				p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					_ = json.NewEncoder(w).Encode(map[string]any{"message": "Forbidden"})
+				})
+
+				_, err := p.execute(context.Background(), map[string]any{
+					"operation":  op,
+					"owner":      "o",
+					"repo":       "r",
+					"ruleset_id": 42,
+					"api_base":   baseURL,
+				})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), op)
+			})
+		}
+
+		t.Run("create_or_update_ruleset rejects non-positive ruleset_id and missing include_refs on create", func(t *testing.T) {
+			t.Parallel()
+
+			p, baseURL := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode([]any{})
+			})
+
+			_, err := p.execute(context.Background(), map[string]any{
+				"operation":  "create_or_update_ruleset",
+				"owner":      "o",
+				"repo":       "r",
+				"ruleset_id": 0,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "'ruleset_id' must be an integer >= 1")
+
+			_, err = p.execute(context.Background(), map[string]any{
+				"operation":    "create_or_update_ruleset",
+				"owner":        "o",
+				"repo":         "r",
+				"ruleset_name": "missing-refs",
+				"api_base":     baseURL,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "'include_refs' is required")
+		})
+
+		t.Run("findRulesetIDByName handles non-array response and page overflow", func(t *testing.T) {
+			t.Parallel()
+
+			pObj, baseObj := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"unexpected": true})
+			})
+			_, err := pObj.execute(context.Background(), map[string]any{
+				"operation":    "create_or_update_ruleset",
+				"owner":        "o",
+				"repo":         "r",
+				"ruleset_name": "x",
+				"target":       "push",
+				"api_base":     baseObj,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unexpected rulesets list response type")
+
+			pMax, baseMax := testProvider(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				page := make([]any, 0, rulesetLookupPerPage)
+				for i := 1; i <= rulesetLookupPerPage; i++ {
+					page = append(page, map[string]any{"id": float64(i), "name": "other"})
+				}
+				_ = json.NewEncoder(w).Encode(page)
+			})
+			_, err = pMax.execute(context.Background(), map[string]any{
+				"operation":    "create_or_update_ruleset",
+				"owner":        "o",
+				"repo":         "r",
+				"ruleset_name": "never-found",
+				"target":       "push",
+				"api_base":     baseMax,
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "exceeded 10 pages")
+		})
+
+		t.Run("create_ruleset wire serialization includes conditions and bypass_actors", func(t *testing.T) {
+			t.Parallel()
+
+			var wireBody map[string]any
+			p, baseURL := testProvider(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&wireBody))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": float64(99), "name": "wire-test"})
+			})
+
+			_, err := p.execute(context.Background(), map[string]any{
+				"operation":    "create_ruleset",
+				"owner":        "o",
+				"repo":         "r",
+				"ruleset_name": "wire-test",
+				"conditions":   map[string]any{"ref_name": map[string]any{"include": []any{"refs/heads/main"}, "exclude": []any{}}},
+				"bypass_actors": []any{
+					map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "always"},
+					map[string]any{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "pull_request"},
+				},
+				"rules": []any{
+					map[string]any{"type": "required_signatures"},
+				},
+				"api_base": baseURL,
+			})
+			require.NoError(t, err)
+			actors := wireBody["bypass_actors"].([]any)
+			require.Len(t, actors, 2)
+			assert.Nil(t, actors[0].(map[string]any)["actor_id"])
+			assert.Equal(t, float64(5), actors[1].(map[string]any)["actor_id"])
+			assert.Contains(t, wireBody["conditions"], "ref_name")
+		})
+	})
+
+	t.Run("initRepoWithReadme rejects invalid nameWithOwner", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		err := p.initRepoWithReadme(context.Background(), p.getClient(), "https://api.github.com", "invalid-no-slash")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid owner/repo")
+	})
+}
+
+func TestBuildRulesetPayload_FullFeaturesAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("combines conditions, bypass_actors, convenience rules, and raw rules without mutating caller map", func(t *testing.T) {
+		t.Parallel()
+
+		origConditions := map[string]any{
+			"repository_name": map[string]any{"include": []any{"~ALL"}, "exclude": []any{}},
+		}
+		inputs := map[string]any{
+			"ruleset_name":               "full-ruleset",
+			"target":                     "branch",
+			"enforcement":                "active",
+			"conditions":                 origConditions,
+			"include_refs":               []any{"refs/heads/main"},
+			"requires_commit_signatures": true,
+			"bypass_actors": []any{
+				map[string]any{"actor_id": float64(5), "actor_type": "RepositoryRole", "bypass_mode": "always"},
+				map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "pull_request"},
+			},
+			"rules": []any{
+				map[string]any{
+					"type": "required_signatures",
+				},
+				map[string]any{
+					"type": "copilot_code_review",
+					"parameters": map[string]any{
+						"review_on_push": false,
+					},
+				},
+			},
+		}
+
+		payload, err := buildRulesetPayload("create_ruleset", inputs, true)
+		require.NoError(t, err)
+		assert.NotContains(t, origConditions, "ref_name", "caller conditions map must not be mutated")
+
+		cond := payload["conditions"].(map[string]any)
+		assert.Contains(t, cond, "repository_name")
+		assert.Contains(t, cond, "ref_name")
+
+		actors := payload["bypass_actors"].([]map[string]any)
+		require.Len(t, actors, 2)
+		assert.Equal(t, 5, actors[0]["actor_id"])
+		assert.Nil(t, actors[1]["actor_id"])
+
+		rules := payload["rules"].([]map[string]any)
+		// required_signatures from raw rules deduplicates convenience required_signatures.
+		require.Len(t, rules, 2)
+		assert.Equal(t, "required_signatures", rules[0]["type"])
+		assert.Equal(t, "copilot_code_review", rules[1]["type"])
+	})
+
+	t.Run("rejects invalid conditions, bypass_actors, target, enforcement, and rules", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name    string
+			inputs  map[string]any
+			wantErr string
+		}{
+			{
+				name:    "invalid target",
+				inputs:  map[string]any{"ruleset_name": "r", "target": "commit", "include_refs": []any{"refs/heads/main"}},
+				wantErr: "invalid 'target'",
+			},
+			{
+				name:    "invalid enforcement",
+				inputs:  map[string]any{"ruleset_name": "r", "enforcement": "warn", "include_refs": []any{"refs/heads/main"}},
+				wantErr: "invalid 'enforcement'",
+			},
+			{
+				name:    "conditions wrong type",
+				inputs:  map[string]any{"ruleset_name": "r", "conditions": "bad"},
+				wantErr: "'conditions' must be an object",
+			},
+			{
+				name:    "bypass_actor missing actor_type",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "bypass_actors": []any{map[string]any{"actor_id": 1}}},
+				wantErr: "actor_type is required",
+			},
+			{
+				name:    "bypass_actor invalid actor_type",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "bypass_actors": []any{map[string]any{"actor_type": "Unknown"}}},
+				wantErr: "actor_type \"Unknown\" is invalid",
+			},
+			{
+				name:    "bypass_actor non-positive actor_id",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "bypass_actors": []any{map[string]any{"actor_type": "Team", "actor_id": 0}}},
+				wantErr: "actor_id must be an integer >= 1",
+			},
+			{
+				name:    "bypass_actor invalid bypass_mode",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "bypass_actors": []any{map[string]any{"actor_type": "Team", "actor_id": 1, "bypass_mode": "never"}}},
+				wantErr: "bypass_mode \"never\" is invalid",
+			},
+			{
+				name:    "raw rule missing type",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "rules": []any{map[string]any{"parameters": map[string]any{}}}},
+				wantErr: "rules[0].type is required",
+			},
+			{
+				name:    "raw rule invalid parameters type",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "rules": []any{map[string]any{"type": "deletion", "parameters": "bad"}}},
+				wantErr: "rules[0].parameters must be an object",
+			},
+			{
+				name:    "mistyped requires_commit_signatures",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": []any{"refs/heads/main"}, "requires_commit_signatures": "true"},
+				wantErr: "'requires_commit_signatures' must be a boolean",
+			},
+			{
+				name:    "mistyped include_refs",
+				inputs:  map[string]any{"ruleset_name": "r", "include_refs": "refs/heads/main"},
+				wantErr: "'include_refs' must be an array of strings",
+			},
+			{
+				name:    "exclude_refs without include_refs on push target",
+				inputs:  map[string]any{"ruleset_name": "r", "target": "push", "exclude_refs": []any{"refs/heads/tmp"}},
+				wantErr: "'include_refs' is required when 'exclude_refs' is set",
+			},
+			{
+				name:    "exclude_refs without include_refs alongside non-ref conditions",
+				inputs:  map[string]any{"ruleset_name": "r", "conditions": map[string]any{"repository_name": map[string]any{"include": []any{"~ALL"}}}, "exclude_refs": []any{"refs/heads/tmp"}},
+				wantErr: "'include_refs' is required when 'exclude_refs' is set",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				_, err := buildRulesetPayload("create_ruleset", tc.inputs, true)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("schema validator accepts new ruleset and update_repo fields", func(t *testing.T) {
+		t.Parallel()
+
+		p := newProvider()
+		validator := sdkprovider.NewSchemaValidator()
+
+		require.NoError(t, validator.ValidateInputs(map[string]any{
+			"operation":     "create_or_update_ruleset",
+			"owner":         "my-org",
+			"repo":          "my-repo",
+			"ruleset_name":  "push-ruleset",
+			"target":        "push",
+			"conditions":    map[string]any{"ref_name": map[string]any{"include": []any{"refs/heads/main"}, "exclude": []any{}}},
+			"bypass_actors": []any{map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "always"}},
+			"rules":         []any{map[string]any{"type": "max_file_size", "parameters": map[string]any{"max_file_size": 10}}},
+		}, p.Descriptor().Schema))
+
+		require.NoError(t, validator.ValidateInputs(map[string]any{
+			"operation":                       "update_repo",
+			"owner":                           "my-org",
+			"repo":                            "my-repo",
+			"visibility":                      "INTERNAL",
+			"has_discussions":                 true,
+			"allow_auto_merge":                true,
+			"allow_update_branch":             true,
+			"web_commit_signoff_required":     true,
+			"squash_merge_commit_title":       "COMMIT_OR_PR_TITLE",
+			"squash_merge_commit_message":     "COMMIT_MESSAGES",
+			"secret_scanning":                 true,
+			"secret_scanning_push_protection": true,
+		}, p.Descriptor().Schema))
+	})
+}
