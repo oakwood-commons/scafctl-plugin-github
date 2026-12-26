@@ -53,14 +53,22 @@ func markRequestAuthenticated(ctx context.Context) {
 	}
 }
 
+type prefetchedTokenHolder struct {
+	token atomic.Value // stores string
+}
+
 func prefetchedTokenFromContext(ctx context.Context) string {
-	tok, _ := ctx.Value(prefetchedTokenKey{}).(string)
+	holder, _ := ctx.Value(prefetchedTokenKey{}).(*prefetchedTokenHolder)
+	if holder == nil {
+		return ""
+	}
+	tok, _ := holder.token.Load().(string)
 	return tok
 }
 
 // hostAuthClients tracks httpc.Client instances constructed by Provider.getClient
 // via weak pointers for their entire lifetime (cleaned up on garbage collection)
-// so ambient HostService GraphQL preflight runs on every default host-authenticated
+// so ambient HostService auth preflight runs on every default host-authenticated
 // client -- including one retained by an in-flight call across ConfigureProvider or
 // StopProvider -- without blocking custom WithClient hooks.
 var hostAuthClients sync.Map
@@ -86,13 +94,15 @@ func isHostAuthClient(c *httpc.Client) bool {
 	return ok
 }
 
-// ensureGraphQLAuth verifies that ambient GitHub credentials are available before
-// issuing a GraphQL request on the provider's default host-authenticated client
-// when no explicit per-step token or auth_profile override is set. Custom clients
-// supplied via WithClient bypass this preflight so their own authentication hooks
-// can execute. Any fetched ambient token is cached on the returned context so
-// injectRequestAuth reuses it without a duplicate RPC.
-func ensureGraphQLAuth(ctx context.Context, client *httpc.Client) (context.Context, error) {
+// ensureHostAuth verifies that ambient GitHub credentials are available before
+// issuing a request for operations that require authentication (GraphQL and
+// search_code) on the provider's default host-authenticated client when no
+// explicit per-step token or auth_profile override is set. Custom clients supplied
+// via WithClient bypass this preflight so their own authentication hooks can
+// execute. Any fetched ambient token is cached in a shared holder on the
+// returned context so injectRequestAuth reuses it without a duplicate RPC and
+// picks up refreshed tokens across paginated requests.
+func ensureHostAuth(ctx context.Context, client *httpc.Client) (context.Context, error) {
 	if !isHostAuthClient(client) {
 		return ctx, nil
 	}
@@ -134,7 +144,9 @@ func ensureGraphQLAuth(ctx context.Context, client *httpc.Client) (context.Conte
 
 	tok := strings.TrimSpace(resp.AccessToken)
 	markRequestAuthenticated(ctx)
-	return context.WithValue(ctx, prefetchedTokenKey{}, tok), nil
+	holder := &prefetchedTokenHolder{}
+	holder.token.Store(tok)
+	return context.WithValue(ctx, prefetchedTokenKey{}, holder), nil
 }
 
 // wasRequestAuthenticated reports whether credentials were attached to the request.
@@ -326,8 +338,12 @@ func refreshRequestAuth(reqCtx context.Context) (string, error) {
 	if resp == nil || strings.TrimSpace(resp.AccessToken) == "" {
 		return "", fmt.Errorf("empty refreshed github token")
 	}
+	freshTok := strings.TrimSpace(resp.AccessToken)
+	if holder, ok := reqCtx.Value(prefetchedTokenKey{}).(*prefetchedTokenHolder); ok && holder != nil {
+		holder.token.Store(freshTok)
+	}
 	markRequestAuthenticated(reqCtx)
-	return "Bearer " + strings.TrimSpace(resp.AccessToken), nil
+	return "Bearer " + freshTok, nil
 }
 
 // installCrossOriginRedirectStripper wraps client's underlying CheckRedirect hook so

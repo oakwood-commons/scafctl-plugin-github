@@ -124,7 +124,7 @@ func graphqlDo(ctx context.Context, client *httpc.Client, apiBase, query string,
 	if strings.HasPrefix(strings.TrimSpace(query), "mutation") {
 		requestCtx = context.WithValue(requestCtx, graphqlMutationContextKey{}, true)
 	}
-	requestCtx, err = ensureGraphQLAuth(requestCtx, client)
+	requestCtx, err = ensureHostAuth(requestCtx, client)
 	if err != nil {
 		return nil, err
 	}

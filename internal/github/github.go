@@ -78,6 +78,8 @@ var allOperations = []string{
 	"list_issues", "get_issue", "list_issue_comments", "list_issue_timeline",
 	"list_branches", "get_branch", "list_tags",
 	"list_pr_comments",
+	// Search operations (REST)
+	"search_repos", "search_code", "search_issues",
 	// Review thread & PR review operations
 	"list_review_threads", "list_pr_reviews", "reply_to_review_thread", "resolve_review_thread",
 	// CI/CD check operations (REST)
@@ -131,6 +133,9 @@ var readOperations = map[string]bool{
 	"list_branches": true, "get_branch": true, "list_tags": true,
 	"get_head_oid":        true,
 	"list_pr_comments":    true,
+	"search_repos":        true,
+	"search_code":         true,
+	"search_issues":       true,
 	"list_review_threads": true,
 	"list_pr_reviews":     true,
 	"list_check_runs":     true, "get_workflow_run": true, "get_job_logs": true,
@@ -147,6 +152,19 @@ var readOperations = map[string]bool{
 	"list_custom_properties": true,
 	"state_load":             true,
 }
+
+// noOwnerRepoOperations are operations that do not require owner or repo up front in execute().
+var noOwnerRepoOperations = map[string]bool{
+	"create_repo":   true,
+	"api_call":      true,
+	"search_repos":  true,
+	"search_code":   true,
+	"search_issues": true,
+}
+
+// orgScopedOperations are organization-scoped operations that require owner,
+// without requiring repo, up front in execute().
+var orgScopedOperations = map[string]bool{}
 
 // Provider implements GitHub API operations as a provider.
 type Provider struct {
@@ -232,7 +250,7 @@ func newProvider(opts ...Option) *Provider {
 			APIVersion:  "v1",
 			Version:     version,
 			Description: "Interact with GitHub via GraphQL (reads, issues, PRs, review threads, signed commits, branches, tags, " +
-				"repos, branch protection) and REST (releases, CI check runs, workflow runs, labels, milestones, reactions, " +
+				"repos, branch protection) and REST (releases, search, CI check runs, workflow runs, labels, milestones, reactions, " +
 				"collaborators, webhooks, Actions workflows, variables, environments, repo settings, tag protection, security settings). " +
 				"Includes a generic api_call operation for arbitrary GitHub REST endpoints. " +
 				"Uses the configured GitHub auth handler automatically. " +
@@ -397,15 +415,32 @@ func (*Plugin) DescribeWhatIf(_ context.Context, providerName string, inputs map
 	if providerName != ProviderName {
 		return "", fmt.Errorf("unknown provider: %s", providerName)
 	}
-	operation, _ := inputs["operation"].(string)
-	owner, _ := inputs["owner"].(string)
-	repo, _ := inputs["repo"].(string)
-	target := owner + "/" + repo
+	operation := strings.TrimSpace(getStringInput(inputs, "operation"))
+	owner := strings.TrimSpace(getStringInput(inputs, "owner"))
+	repo := strings.TrimSpace(getStringInput(inputs, "repo"))
+
+	var target string
+	switch {
+	case owner != "" && repo != "":
+		target = owner + "/" + repo
+	case owner != "":
+		target = owner
+	case repo != "":
+		target = repo
+	}
+
+	if target == "" {
+		if operation == "" {
+			return "Would perform GitHub operation", nil
+		}
+		return fmt.Sprintf("Would perform GitHub %s", operation), nil
+	}
+
 	// create_fork_pr writes to a fork rather than the named repo, so the
 	// destination is the most useful part of a what-if for it.
 	if operation == "create_fork_pr" {
-		if forkOrg, _ := inputs["fork_org"].(string); forkOrg != "" {
-			forkRepoName, _ := inputs["fork_repo_name"].(string)
+		if forkOrg := strings.TrimSpace(getStringInput(inputs, "fork_org")); forkOrg != "" {
+			forkRepoName := strings.TrimSpace(getStringInput(inputs, "fork_repo_name"))
 			if forkRepoName == "" {
 				forkRepoName = repo
 			}
@@ -496,6 +531,12 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 		return nil, fmt.Errorf("%s: %w", ProviderName, err)
 	}
 
+	if isSearchOperation(operation) {
+		if _, err := prepareSearchParams(operation, inputs); err != nil {
+			return nil, fmt.Errorf("%s: %w", ProviderName, err)
+		}
+	}
+
 	// Dry-run support: return mock data for write operations
 	if dryRun := sdkprovider.DryRunFromContext(ctx); dryRun {
 		return executeDryRun(operation)
@@ -509,10 +550,8 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 	}
 	apiBase = strings.TrimRight(apiBase, "/")
 
-	// Most operations require owner and repo. Only create_repo and api_call handle
-	// these fields internally (owner is optional, repo validated inside).
-	if operation != "create_repo" && operation != "api_call" && (owner == "" || repo == "") {
-		return nil, fmt.Errorf("%s: 'owner' and 'repo' are required for %s operation", ProviderName, operation)
+	if err := validateOperationScope(operation, owner, repo); err != nil {
+		return nil, err
 	}
 
 	client := p.getClient()
@@ -551,6 +590,14 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 		result, err = p.executeListTags(ctx, client, apiBase, owner, repo, inputs)
 	case "get_head_oid":
 		result, err = p.executeGetHeadOID(ctx, client, apiBase, owner, repo, inputs)
+
+	// --- Search operations (REST) ---
+	case "search_repos":
+		result, err = p.executeSearchRepos(ctx, client, apiBase, inputs)
+	case "search_code":
+		result, err = p.executeSearchCode(ctx, client, apiBase, inputs)
+	case "search_issues":
+		result, err = p.executeSearchIssues(ctx, client, apiBase, inputs)
 
 	// --- Review thread & PR review operations (GraphQL) ---
 	case "list_review_threads":
@@ -738,6 +785,28 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 
 	lgr.V(1).Info("provider completed", "provider", ProviderName, "operation", operation)
 	return result, nil
+}
+
+// validateOperationScope enforces the 3-tier owner/repo scope requirement for operation.
+func validateOperationScope(operation, owner, repo string) error {
+	return validateOperationScopeWithSets(operation, owner, repo, noOwnerRepoOperations, orgScopedOperations)
+}
+
+func validateOperationScopeWithSets(operation, owner, repo string, noOwnerRepo, orgScoped map[string]bool) error {
+	if noOwnerRepo[operation] {
+		return nil
+	}
+	trimmedOwner := strings.TrimSpace(owner)
+	if orgScoped[operation] {
+		if trimmedOwner == "" {
+			return fmt.Errorf("%s: 'owner' is required for %s operation", ProviderName, operation)
+		}
+		return nil
+	}
+	if trimmedOwner == "" || strings.TrimSpace(repo) == "" {
+		return fmt.Errorf("%s: 'owner' and 'repo' are required for %s operation", ProviderName, operation)
+	}
+	return nil
 }
 
 // validateOperationState validates operation-specific 'state' values before dry-run
@@ -1117,6 +1186,24 @@ func buildInputSchema() *jsonschema.Schema {
 				sdkhelper.WithDefault(30),
 			),
 
+			// --- Search operation fields ---
+			"query": sdkhelper.StringProp("GitHub search query string (for search_repos, search_code, search_issues)",
+				sdkhelper.WithMinLength(1),
+				sdkhelper.WithMaxLength(maxSearchQueryLength),
+				sdkhelper.WithExample("org:my-org topic:scafctl"),
+			),
+			"search_sort": sdkhelper.StringProp("Case-insensitive sort field for search operations (search_repos: stars, forks, help-wanted-issues, updated; search_code: indexed; search_issues: comments, reactions, reactions-+1, reactions--1, reactions-smile, reactions-thinking_face, reactions-heart, reactions-tada, interactions, created, updated)",
+				sdkhelper.WithPattern(caseInsensitiveLiteralPattern(allAllowedSearchSortValues()...)),
+			),
+			"order": sdkhelper.StringProp("Sort direction for search operations (case-insensitive: asc or desc)",
+				sdkhelper.WithPattern(caseInsensitiveLiteralPattern("asc", "desc")),
+				sdkhelper.WithDefault(defaultSearchOrder),
+			),
+			"max_results": sdkhelper.IntProp("Maximum total search results to collect across pages (1..1000). Defaults to fetching a single page (per_page).",
+				sdkhelper.WithMinimum(1),
+				sdkhelper.WithMaximum(maxSearchResultsLimit),
+			),
+
 			// --- Issue fields ---
 			"title": sdkhelper.StringProp("Title for issue or pull request create/update",
 				sdkhelper.WithMaxLength(1000),
@@ -1462,6 +1549,15 @@ owner: octocat
 repo: hello-world
 path: README.md
 ref: main`,
+		},
+		{
+			Name:        "Search repositories",
+			Description: "Search GitHub repositories using GitHub search syntax",
+			YAML: `operation: search_repos
+query: "org:my-org topic:scafctl"
+search_sort: updated
+order: desc
+max_results: 50`,
 		},
 		{
 			Name:        "Create a signed commit",
