@@ -250,7 +250,7 @@ state:
 - An already-open pull request from `branch` to `base` is reused, not duplicated, so repeated saves keep feeding one pull request. A pull request from a fork that happens to use the same branch name is not mistaken for it.
 - The output gains `pull_request: {number, url, created}`; `created` is `false` when an open pull request was reused.
 - The block is validated before anything is committed. If the commit succeeds but the pull request cannot be opened, `state_save` fails with an error that names the commit OID and the branch. A re-run repeats the commit and then retries the pull request.
-- `base_ref` may be a tag or commit SHA when it only seeds the branch, but a pull request needs a branch. A SHA `base_ref` is rejected up front unless `pull_request.base` is set; with a tag `base_ref`, always set `pull_request.base`, otherwise the pull request fails after the commit.
+- `base_ref` may be a tag or commit SHA when it only seeds the branch, but a pull request needs a branch. `state_save` verifies that the effective pull request base exists under `refs/heads/` before creating a branch or committing, so a SHA or tag `base_ref` without `pull_request.base` (or a nonexistent `pull_request.base` branch) fails up front before any commit.
 - Not supported when `state_save` has to initialize an empty repository (one with no commits). It fails before writing anything; add an initial commit first.
 
 ## Authentication
