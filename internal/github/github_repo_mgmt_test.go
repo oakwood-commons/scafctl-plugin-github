@@ -3687,6 +3687,8 @@ func TestBuildRulesetPayload_FullFeaturesAndValidation(t *testing.T) {
 			"bypass_actors": []any{
 				map[string]any{"actor_id": float64(5), "actor_type": "RepositoryRole", "bypass_mode": "always"},
 				map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "pull_request"},
+				map[string]any{"actor_id": float64(42), "actor_type": "User", "bypass_mode": "always"},
+				map[string]any{"actor_id": float64(7), "actor_type": "EnterpriseRole", "bypass_mode": "pull_request"},
 			},
 			"rules": []any{
 				map[string]any{
@@ -3710,9 +3712,13 @@ func TestBuildRulesetPayload_FullFeaturesAndValidation(t *testing.T) {
 		assert.Contains(t, cond, "ref_name")
 
 		actors := payload["bypass_actors"].([]map[string]any)
-		require.Len(t, actors, 2)
+		require.Len(t, actors, 4)
 		assert.Equal(t, 5, actors[0]["actor_id"])
 		assert.Nil(t, actors[1]["actor_id"])
+		assert.Equal(t, 42, actors[2]["actor_id"])
+		assert.Equal(t, "User", actors[2]["actor_type"])
+		assert.Equal(t, 7, actors[3]["actor_id"])
+		assert.Equal(t, "EnterpriseRole", actors[3]["actor_type"])
 
 		rules := payload["rules"].([]map[string]any)
 		// required_signatures from raw rules deduplicates convenience required_signatures.
@@ -3810,18 +3816,24 @@ func TestBuildRulesetPayload_FullFeaturesAndValidation(t *testing.T) {
 		t.Parallel()
 
 		p := newProvider()
+		desc, err := NewPlugin().GetProviderDescriptor(context.Background(), ProviderName)
+		require.NoError(t, err)
 		validator := sdkprovider.NewSchemaValidator()
 
 		require.NoError(t, validator.ValidateInputs(map[string]any{
-			"operation":     "create_or_update_ruleset",
-			"owner":         "my-org",
-			"repo":          "my-repo",
-			"ruleset_name":  "push-ruleset",
-			"target":        "push",
-			"conditions":    map[string]any{"ref_name": map[string]any{"include": []any{"refs/heads/main"}, "exclude": []any{}}},
-			"bypass_actors": []any{map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "always"}},
-			"rules":         []any{map[string]any{"type": "max_file_size", "parameters": map[string]any{"max_file_size": 10}}},
-		}, p.Descriptor().Schema))
+			"operation":    "create_or_update_ruleset",
+			"owner":        "my-org",
+			"repo":         "my-repo",
+			"ruleset_name": "push-ruleset",
+			"target":       "push",
+			"conditions":   map[string]any{"ref_name": map[string]any{"include": []any{"refs/heads/main"}, "exclude": []any{}}},
+			"bypass_actors": []any{
+				map[string]any{"actor_id": nil, "actor_type": "DeployKey", "bypass_mode": "always"},
+				map[string]any{"actor_id": 42, "actor_type": "User", "bypass_mode": "always"},
+				map[string]any{"actor_id": 7, "actor_type": "EnterpriseRole", "bypass_mode": "pull_request"},
+			},
+			"rules": []any{map[string]any{"type": "max_file_size", "parameters": map[string]any{"max_file_size": 10}}},
+		}, desc.Schema))
 
 		require.NoError(t, validator.ValidateInputs(map[string]any{
 			"operation":                       "update_repo",

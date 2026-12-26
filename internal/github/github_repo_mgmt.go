@@ -453,12 +453,12 @@ func rulesetBypassActorsSchema() *jsonschema.Schema {
 			[]string{"actor_type"},
 			map[string]*jsonschema.Schema{
 				"actor_id": {
-					Description: "Numeric ID of the bypass actor (omitted or null for DeployKey)",
+					Description: "Numeric ID of the bypass actor (omitted or null for OrganizationAdmin, DeployKey, or EnterpriseOwner)",
 					Types:       []string{"integer", "null"},
 					Minimum:     &actorIDMin,
 				},
 				"actor_type": sdkhelper.StringProp("Type of actor permitted to bypass the ruleset",
-					sdkhelper.WithEnum("Integration", "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey", "EnterpriseOwner"),
+					sdkhelper.WithEnum("Integration", "OrganizationAdmin", "RepositoryRole", "Team", "User", "DeployKey", "EnterpriseOwner", "EnterpriseRole"),
 				),
 				"bypass_mode": sdkhelper.StringProp("When the actor can bypass the ruleset",
 					sdkhelper.WithEnum("always", "pull_request", "exempt"),
@@ -1101,7 +1101,7 @@ func parseBypassActors(operation string, rawActors any) ([]map[string]any, error
 		}
 		actorType = strings.TrimSpace(actorType)
 		switch actorType {
-		case "Integration", "OrganizationAdmin", "RepositoryRole", "Team", "DeployKey", "EnterpriseOwner":
+		case "Integration", "OrganizationAdmin", "RepositoryRole", "Team", "User", "DeployKey", "EnterpriseOwner", "EnterpriseRole":
 		default:
 			return nil, fmt.Errorf("%s: bypass_actors[%d].actor_type %q is invalid", operation, i, actorType)
 		}
