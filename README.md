@@ -14,17 +14,19 @@ A [scafctl](https://github.com/oakwood-commons/scafctl) plugin that provides the
 ## Supported Operations
 
 ### Read Operations
-`get_repo`, `get_file`, `list_releases`, `get_latest_release`, `list_pull_requests`, `get_pull_request`, `list_issues`, `get_issue`, `list_issue_comments`, `list_issue_timeline`, `list_branches`, `get_branch`, `list_tags`, `get_head_oid`, `list_pr_comments`, `list_review_threads`, `list_pr_reviews`, `list_check_runs`, `get_workflow_run`, `get_job_logs`, `list_commit_pulls`, `list_rulesets`, `get_ruleset`, `list_labels`, `list_milestones`, `list_reactions`, `list_collaborators`, `list_webhooks`, `list_workflow_runs`, `list_repo_variables`, `list_environments`, `list_topics`, `list_custom_properties`, `list_org_rulesets`, `get_org_ruleset`, `list_org_variables`, `list_org_secrets`, `list_org_custom_properties`
+`get_repo`, `get_file`, `list_releases`, `get_latest_release`, `list_pull_requests`, `get_pull_request`, `list_issues`, `get_issue`, `list_issue_comments`, `list_issue_timeline`, `list_branches`, `get_branch`, `list_tags`, `get_head_oid`, `list_pr_comments`, `list_review_threads`, `list_pr_reviews`, `list_check_runs`, `get_workflow_run`, `get_job_logs`, `list_commit_pulls`, `list_rulesets`, `get_ruleset`, `list_labels`, `list_milestones`, `list_reactions`, `list_collaborators`, `list_org_teams` (org-scoped), `get_org_team` (org-scoped), `list_repo_teams`, `list_webhooks`, `list_workflow_runs`, `get_repo_actions_permissions`, `get_org_actions_permissions` (org-scoped), `get_repo_workflow_permissions`, `get_org_workflow_permissions` (org-scoped), `list_repo_variables`, `list_environment_variables`, `list_repo_secrets`, `list_environment_secrets`, `list_environments`, `list_topics`, `list_custom_properties`, `list_org_rulesets`, `get_org_ruleset`, `list_org_variables`, `list_org_secrets`, `list_org_custom_properties`
 
 ### Search Operations
 `search_repos`, `search_code`, `search_issues` -- GitHub REST Search API read operations (`query`, optional `search_sort`, `order`, `per_page`, `max_results`; no `owner` or `repo` required; `search_code` requires authentication)
 
 ### Write Operations
-`create_issue`, `update_issue`, `create_issue_comment`, `create_pull_request`, `update_pull_request`, `merge_pull_request`, `close_pull_request`, `request_reviewers`, `create_commit`, `create_branch`, `delete_branch`, `create_tag`, `delete_tag`, `create_release`, `update_release`, `delete_release`, `create_repo`, `update_repo`, `create_ruleset`, `update_ruleset`, `delete_ruleset`, `create_or_update_ruleset`, `enable_vulnerability_alerts`, `enable_automated_security_fixes`, `enable_private_vulnerability_reporting`, `create_label`, `update_label`, `delete_label`, `add_labels_to_issue`, `remove_label_from_issue`, `create_milestone`, `update_milestone`, `delete_milestone`, `add_reaction`, `delete_reaction`, `add_collaborator`, `remove_collaborator`, `create_webhook`, `update_webhook`, `delete_webhook`, `dispatch_workflow`, `cancel_workflow_run`, `rerun_workflow`, `create_or_update_variable`, `delete_variable`, `create_or_update_environment`, `delete_environment`, `replace_topics`, `fork_repo`, `create_from_template`, `set_custom_properties`, `reply_to_review_thread`, `resolve_review_thread`, `create_org_ruleset`, `update_org_ruleset`, `delete_org_ruleset`, `create_or_update_org_ruleset`, `create_or_update_org_variable`, `delete_org_variable`, `create_or_update_org_custom_property`, `delete_org_custom_property`
+`create_issue`, `update_issue`, `create_issue_comment`, `create_pull_request`, `update_pull_request`, `merge_pull_request`, `close_pull_request`, `request_reviewers`, `create_commit`, `create_branch`, `delete_branch`, `create_tag`, `delete_tag`, `create_release`, `update_release`, `delete_release`, `create_repo`, `update_repo`, `create_ruleset`, `update_ruleset`, `delete_ruleset`, `create_or_update_ruleset`, `enable_vulnerability_alerts`, `enable_automated_security_fixes`, `enable_private_vulnerability_reporting`, `create_label`, `update_label`, `delete_label`, `add_labels_to_issue`, `remove_label_from_issue`, `create_milestone`, `update_milestone`, `delete_milestone`, `add_reaction`, `delete_reaction`, `add_collaborator`, `remove_collaborator`, `add_or_update_repo_team`, `remove_repo_team`, `create_webhook`, `update_webhook`, `delete_webhook`, `dispatch_workflow`, `cancel_workflow_run`, `rerun_workflow`, `set_repo_actions_permissions`, `set_org_actions_permissions` (org-scoped), `set_repo_workflow_permissions`, `set_org_workflow_permissions` (org-scoped), `create_or_update_variable`, `delete_variable`, `create_or_update_environment_variable`, `delete_environment_variable`, `create_or_update_environment`, `delete_environment`, `replace_topics`, `fork_repo`, `create_from_template`, `set_custom_properties`, `reply_to_review_thread`, `resolve_review_thread`, `create_org_ruleset`, `update_org_ruleset`, `delete_org_ruleset`, `create_or_update_org_ruleset`, `create_or_update_org_variable`, `delete_org_variable`, `create_or_update_org_custom_property`, `delete_org_custom_property`
 
 ### Organization-Scoped Operations
-These 13 operations require `owner` (the organization login) and omit `repo`:
+These 19 operations require `owner` (the organization login) and omit `repo`:
 - **Rulesets**: `list_org_rulesets`, `get_org_ruleset`, `create_org_ruleset`, `update_org_ruleset`, `delete_org_ruleset`, `create_or_update_org_ruleset`
+- **Teams**: `list_org_teams`, `get_org_team`
+- **Actions & workflow permissions**: `get_org_actions_permissions`, `set_org_actions_permissions`, `get_org_workflow_permissions`, `set_org_workflow_permissions`
 - **Actions variables**: `list_org_variables`, `create_or_update_org_variable`, `delete_org_variable`
 - **Actions secrets metadata (read-only)**: `list_org_secrets` (returns metadata only, never secret values)
 - **Custom property schemas**: `list_org_custom_properties`, `create_or_update_org_custom_property`, `delete_org_custom_property`
@@ -296,6 +298,80 @@ actions:
       color: "0e8a16"
       label_description: "Needs triage"
       upsert: true
+```
+
+```yaml
+# Configure teams, Actions permissions, workflow token defaults, and environment governance
+resolvers:
+  platform-team:
+    resolve:
+      with:
+        - provider: github
+          inputs:
+            operation: get_org_team
+            owner: my-org
+            team_slug: platform-engineers
+  repo-secrets-meta:
+    resolve:
+      with:
+        - provider: github
+          inputs:
+            operation: list_repo_secrets
+            owner: my-org
+            repo: my-repo
+  env-secrets-meta:
+    resolve:
+      with:
+        - provider: github
+          inputs:
+            operation: list_environment_secrets
+            owner: my-org
+            repo: my-repo
+            environment_name: production
+
+actions:
+  - provider: github
+    inputs:
+      operation: add_or_update_repo_team
+      owner: my-org
+      repo: my-repo
+      team_slug: platform-engineers
+      permission: maintain
+  - provider: github
+    inputs:
+      operation: set_repo_actions_permissions
+      owner: my-org
+      repo: my-repo
+      actions_enabled: true
+      allowed_actions: selected
+      sha_pinning_required: true
+      github_owned_allowed: true
+      verified_allowed: false
+  - provider: github
+    inputs:
+      operation: set_repo_workflow_permissions
+      owner: my-org
+      repo: my-repo
+      default_workflow_permissions: read
+      can_approve_pull_request_reviews: false
+  - provider: github
+    inputs:
+      operation: create_or_update_environment
+      owner: my-org
+      repo: my-repo
+      environment_name: production
+      prevent_self_review: true
+      deployment_branch_policy:
+        protected_branches: true
+        custom_branch_policies: false
+  - provider: github
+    inputs:
+      operation: create_or_update_environment_variable
+      owner: my-org
+      repo: my-repo
+      environment_name: production
+      variable_name: DEPLOY_REGION
+      variable_value: us-east-1
 ```
 
 ### Repository Initialization in Signed-Commit Organizations
