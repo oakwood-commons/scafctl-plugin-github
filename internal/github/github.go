@@ -119,6 +119,11 @@ var allOperations = []string{
 	"fork_repo", "create_from_template", "create_fork_pr",
 	// Custom properties (REST)
 	"list_custom_properties", "set_custom_properties",
+	// Organization governance operations (REST)
+	"list_org_rulesets", "get_org_ruleset", "create_org_ruleset", "update_org_ruleset", "delete_org_ruleset", "create_or_update_org_ruleset",
+	"list_org_variables", "create_or_update_org_variable", "delete_org_variable",
+	"list_org_secrets",
+	"list_org_custom_properties", "create_or_update_org_custom_property", "delete_org_custom_property",
 	// Generic API call (REST)
 	"api_call",
 	// State operations
@@ -140,20 +145,25 @@ var readOperations = map[string]bool{
 	"list_review_threads": true,
 	"list_pr_reviews":     true,
 	"list_check_runs":     true, "get_workflow_run": true, "get_job_logs": true,
-	"list_commit_pulls":      true,
-	"list_rulesets":          true,
-	"get_ruleset":            true,
-	"list_labels":            true,
-	"list_milestones":        true,
-	"list_reactions":         true,
-	"list_collaborators":     true,
-	"list_webhooks":          true,
-	"list_workflow_runs":     true,
-	"list_repo_variables":    true,
-	"list_environments":      true,
-	"list_topics":            true,
-	"list_custom_properties": true,
-	"state_load":             true,
+	"list_commit_pulls":          true,
+	"list_rulesets":              true,
+	"get_ruleset":                true,
+	"list_labels":                true,
+	"list_milestones":            true,
+	"list_reactions":             true,
+	"list_collaborators":         true,
+	"list_webhooks":              true,
+	"list_workflow_runs":         true,
+	"list_repo_variables":        true,
+	"list_environments":          true,
+	"list_topics":                true,
+	"list_custom_properties":     true,
+	"list_org_rulesets":          true,
+	"get_org_ruleset":            true,
+	"list_org_variables":         true,
+	"list_org_secrets":           true,
+	"list_org_custom_properties": true,
+	"state_load":                 true,
 }
 
 // noOwnerRepoOperations are operations that do not require owner or repo up front in execute().
@@ -167,7 +177,21 @@ var noOwnerRepoOperations = map[string]bool{
 
 // orgScopedOperations are organization-scoped operations that require owner,
 // without requiring repo, up front in execute().
-var orgScopedOperations = map[string]bool{}
+var orgScopedOperations = map[string]bool{
+	"list_org_rulesets":                    true,
+	"get_org_ruleset":                      true,
+	"create_org_ruleset":                   true,
+	"update_org_ruleset":                   true,
+	"delete_org_ruleset":                   true,
+	"create_or_update_org_ruleset":         true,
+	"list_org_variables":                   true,
+	"create_or_update_org_variable":        true,
+	"delete_org_variable":                  true,
+	"list_org_secrets":                     true,
+	"list_org_custom_properties":           true,
+	"create_or_update_org_custom_property": true,
+	"delete_org_custom_property":           true,
+}
 
 // Provider implements GitHub API operations as a provider.
 type Provider struct {
@@ -257,7 +281,8 @@ func newProvider(opts ...Option) *Provider {
 			Version:     version,
 			Description: "Interact with GitHub via GraphQL (reads, issues, PRs, review threads, signed commits, branches, tags, " +
 				"repos, branch protection) and REST (releases, search, CI check runs, workflow runs, labels, milestones, reactions, " +
-				"collaborators, webhooks, Actions workflows, variables, environments, repo settings, tag protection, security settings). " +
+				"collaborators, webhooks, Actions workflows, variables, environments, repo settings, tag protection, security settings, " +
+				"organization rulesets, organization Actions variables/secrets metadata, and organization custom property schemas). " +
 				"Includes a generic api_call operation for arbitrary GitHub REST endpoints. " +
 				"Uses the configured GitHub auth handler automatically. " +
 				"Commit operations use createCommitOnBranch for GPG-signed multi-file atomic commits.",
@@ -333,6 +358,10 @@ func newProvider(opts ...Option) *Provider {
 				"fork_repo", "create_from_template", "create_fork_pr",
 				// Custom properties mutations
 				"set_custom_properties",
+				// Organization governance mutations
+				"create_org_ruleset", "update_org_ruleset", "delete_org_ruleset", "create_or_update_org_ruleset",
+				"create_or_update_org_variable", "delete_org_variable",
+				"create_or_update_org_custom_property", "delete_org_custom_property",
 			},
 			SensitiveFields: []string{"webhook_secret", "token"},
 			Links: []sdkprovider.Link{
@@ -428,6 +457,8 @@ func (*Plugin) DescribeWhatIf(_ context.Context, providerName string, inputs map
 
 	var target string
 	switch {
+	case orgScopedOperations[operation] && owner != "":
+		target = owner
 	case owner != "" && repo != "":
 		target = owner + "/" + repo
 	case owner != "":
@@ -782,6 +813,34 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 	case "set_custom_properties":
 		result, err = p.executeSetCustomProperties(ctx, client, apiBase, owner, repo, inputs)
 
+	// --- Organization governance operations (REST) ---
+	case "list_org_rulesets":
+		result, err = p.executeListOrgRulesets(ctx, client, apiBase, owner, inputs)
+	case "get_org_ruleset":
+		result, err = p.executeGetOrgRuleset(ctx, client, apiBase, owner, inputs)
+	case "create_org_ruleset":
+		result, err = p.executeCreateOrgRuleset(ctx, client, apiBase, owner, inputs)
+	case "update_org_ruleset":
+		result, err = p.executeUpdateOrgRuleset(ctx, client, apiBase, owner, inputs)
+	case "delete_org_ruleset":
+		result, err = p.executeDeleteOrgRuleset(ctx, client, apiBase, owner, inputs)
+	case "create_or_update_org_ruleset":
+		result, err = p.executeCreateOrUpdateOrgRuleset(ctx, client, apiBase, owner, inputs)
+	case "list_org_variables":
+		result, err = p.executeListOrgVariables(ctx, client, apiBase, owner, inputs)
+	case "create_or_update_org_variable":
+		result, err = p.executeCreateOrUpdateOrgVariable(ctx, client, apiBase, owner, inputs)
+	case "delete_org_variable":
+		result, err = p.executeDeleteOrgVariable(ctx, client, apiBase, owner, inputs)
+	case "list_org_secrets":
+		result, err = p.executeListOrgSecrets(ctx, client, apiBase, owner, inputs)
+	case "list_org_custom_properties":
+		result, err = p.executeListOrgCustomProperties(ctx, client, apiBase, owner)
+	case "create_or_update_org_custom_property":
+		result, err = p.executeCreateOrUpdateOrgCustomProperty(ctx, client, apiBase, owner, inputs)
+	case "delete_org_custom_property":
+		result, err = p.executeDeleteOrgCustomProperty(ctx, client, apiBase, owner, inputs)
+
 	// --- Generic API call (REST) ---
 	case "api_call":
 		result, err = p.executeAPICall(ctx, client, apiBase, inputs)
@@ -1126,8 +1185,8 @@ func (p *Provider) doRESTRequestWithHeaders(ctx context.Context, client *httpc.C
 		return nil, resp.Header, re
 	}
 
-	// DELETE with 204 No Content
-	if resp.StatusCode == http.StatusNoContent {
+	// Mutating REST endpoints such as 204 No Content and 201 Created on variable creation may return empty bodies.
+	if resp.StatusCode == http.StatusNoContent || (method != http.MethodGet && len(bytes.TrimSpace(respBody)) == 0) {
 		return map[string]any{}, resp.Header, nil
 	}
 
@@ -1148,6 +1207,10 @@ func buildInputSchema() *jsonschema.Schema {
 	milestoneMin := 1.0
 	milestoneMinLen := 1
 	milestoneMaxLen := 200
+	customPropDefaultMinLen := 1
+	customPropDefaultMaxLen := 1000
+	customPropDefaultMinItems := 1
+	customPropMaxAllowedValues := maxOrgCustomPropertyAllowedValues
 
 	return sdkhelper.ObjectSchema(
 		[]string{"operation"},
@@ -1157,11 +1220,11 @@ func buildInputSchema() *jsonschema.Schema {
 				sdkhelper.WithEnum(operationEnums...),
 				sdkhelper.WithExample("get_repo"),
 			),
-			"owner": sdkhelper.StringProp("Repository owner (user or organization)",
+			"owner": sdkhelper.StringProp("Repository owner or organization login",
 				sdkhelper.WithExample("octocat"),
 				sdkhelper.WithMaxLength(200),
 			),
-			"repo": sdkhelper.StringProp("Repository name",
+			"repo": sdkhelper.StringProp("Repository name (required for repository-scoped operations; omitted for organization-scoped and search operations)",
 				sdkhelper.WithExample("hello-world"),
 				sdkhelper.WithMaxLength(200),
 			),
@@ -1470,8 +1533,16 @@ func buildInputSchema() *jsonschema.Schema {
 			),
 
 			// --- Variable fields ---
-			"variable_name":  sdkhelper.StringProp("Repository variable name", sdkhelper.WithMaxLength(200)),
-			"variable_value": sdkhelper.StringProp("Repository variable value", sdkhelper.WithMaxLength(65536)),
+			"variable_name":  sdkhelper.StringProp("Repository or organization Actions variable name", sdkhelper.WithMaxLength(200)),
+			"variable_value": sdkhelper.StringProp("Repository or organization Actions variable value", sdkhelper.WithMaxLength(65536)),
+			"variable_visibility": sdkhelper.StringProp("Visibility for an organization Actions variable (create defaults to private when omitted; update leaves visibility unchanged when omitted)",
+				sdkhelper.WithEnum("all", "private", "selected"),
+			),
+			"selected_repository_ids": sdkhelper.ArrayProp("Repository IDs allowed to access an organization Actions variable when variable_visibility is 'selected'",
+				sdkhelper.WithItems(sdkhelper.IntProp("Repository ID", sdkhelper.WithMinimum(1))),
+				sdkhelper.WithMinItems(1),
+				sdkhelper.WithMaxItems(1000),
+			),
 
 			// --- Environment fields ---
 			"environment_name": sdkhelper.StringProp("Deployment environment name", sdkhelper.WithMaxLength(200)),
@@ -1529,6 +1600,31 @@ func buildInputSchema() *jsonschema.Schema {
 
 			// --- Custom properties fields ---
 			"properties": sdkhelper.ObjectProp("Custom properties to set (key-value map)", nil, nil),
+			"property_name": sdkhelper.StringProp("Organization custom property schema name",
+				sdkhelper.WithMinLength(1),
+				sdkhelper.WithMaxLength(200),
+			),
+			"value_type": sdkhelper.StringProp("Value type for an organization custom property schema",
+				sdkhelper.WithEnum("string", "single_select", "multi_select", "true_false", "url"),
+			),
+			"required": sdkhelper.BoolProp("Whether an organization custom property is required on repositories"),
+			"default_value": {
+				Description: "Default value for an organization custom property (string for string, url, true_false, or single_select; array of strings for multi_select; null to clear an existing default)",
+				Types:       []string{"string", "array", "null"},
+				MinLength:   &customPropDefaultMinLen,
+				MaxLength:   &customPropDefaultMaxLen,
+				Items:       sdkhelper.StringProp("Default option value", sdkhelper.WithMinLength(1), sdkhelper.WithMaxLength(200)),
+				MinItems:    &customPropDefaultMinItems,
+				MaxItems:    &customPropMaxAllowedValues,
+			},
+			"allowed_values": sdkhelper.ArrayProp("Allowed option values for single_select or multi_select organization custom properties",
+				sdkhelper.WithItems(sdkhelper.StringProp("Allowed option value", sdkhelper.WithMinLength(1), sdkhelper.WithMaxLength(200))),
+				sdkhelper.WithMinItems(1),
+				sdkhelper.WithMaxItems(customPropMaxAllowedValues),
+			),
+			"values_editable_by": sdkhelper.StringProp("Who may edit values of an organization custom property (leaves setting unchanged when omitted)",
+				sdkhelper.WithEnum("org_actors", "org_and_repo_actors"),
+			),
 
 			// --- Generic API call fields ---
 			"endpoint": sdkhelper.StringProp("Relative API path for api_call. Must start with /.",
@@ -1782,6 +1878,49 @@ pull_request:
   body: "Automated state update"
   base: main
   draft: false`,
+		},
+		{
+			Name:        "Create or update an organization ruleset",
+			Description: "Idempotently create or update an organization-level ruleset targeting selected repositories",
+			YAML: `operation: create_or_update_org_ruleset
+owner: my-org
+ruleset_name: org-main-protection
+target: branch
+enforcement: active
+conditions:
+  repository_name:
+    include: ["~ALL"]
+    exclude: []
+  ref_name:
+    include: ["~DEFAULT_BRANCH"]
+    exclude: []
+requires_commit_signatures: true`,
+		},
+		{
+			Name:        "Create or update an organization Actions variable",
+			Description: "Upsert an organization-scoped Actions variable scoped to selected repositories",
+			YAML: `operation: create_or_update_org_variable
+owner: my-org
+variable_name: DEPLOY_ENV
+variable_value: staging
+variable_visibility: selected
+selected_repository_ids:
+  - 123456`,
+		},
+		{
+			Name:        "Define an organization custom property schema",
+			Description: "Create or update an organization custom property schema definition",
+			YAML: `operation: create_or_update_org_custom_property
+owner: my-org
+property_name: tier
+value_type: single_select
+required: true
+default_value: standard
+allowed_values:
+  - critical
+  - standard
+description: Service criticality tier
+values_editable_by: org_actors`,
 		},
 	}
 }

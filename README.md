@@ -14,13 +14,20 @@ A [scafctl](https://github.com/oakwood-commons/scafctl) plugin that provides the
 ## Supported Operations
 
 ### Read Operations
-`get_repo`, `get_file`, `list_releases`, `get_latest_release`, `list_pull_requests`, `get_pull_request`, `list_issues`, `get_issue`, `list_issue_comments`, `list_issue_timeline`, `list_branches`, `get_branch`, `list_tags`, `get_head_oid`, `list_pr_comments`, `list_review_threads`, `list_pr_reviews`, `list_check_runs`, `get_workflow_run`, `get_job_logs`, `list_commit_pulls`, `list_rulesets`, `get_ruleset`, `list_labels`, `list_milestones`, `list_reactions`, `list_collaborators`, `list_webhooks`, `list_workflow_runs`, `list_repo_variables`, `list_environments`, `list_topics`, `list_custom_properties`
+`get_repo`, `get_file`, `list_releases`, `get_latest_release`, `list_pull_requests`, `get_pull_request`, `list_issues`, `get_issue`, `list_issue_comments`, `list_issue_timeline`, `list_branches`, `get_branch`, `list_tags`, `get_head_oid`, `list_pr_comments`, `list_review_threads`, `list_pr_reviews`, `list_check_runs`, `get_workflow_run`, `get_job_logs`, `list_commit_pulls`, `list_rulesets`, `get_ruleset`, `list_labels`, `list_milestones`, `list_reactions`, `list_collaborators`, `list_webhooks`, `list_workflow_runs`, `list_repo_variables`, `list_environments`, `list_topics`, `list_custom_properties`, `list_org_rulesets`, `get_org_ruleset`, `list_org_variables`, `list_org_secrets`, `list_org_custom_properties`
 
 ### Search Operations
 `search_repos`, `search_code`, `search_issues` -- GitHub REST Search API read operations (`query`, optional `search_sort`, `order`, `per_page`, `max_results`; no `owner` or `repo` required; `search_code` requires authentication)
 
 ### Write Operations
-`create_issue`, `update_issue`, `create_issue_comment`, `create_pull_request`, `update_pull_request`, `merge_pull_request`, `close_pull_request`, `request_reviewers`, `create_commit`, `create_branch`, `delete_branch`, `create_tag`, `delete_tag`, `create_release`, `update_release`, `delete_release`, `create_repo`, `update_repo`, `create_ruleset`, `update_ruleset`, `delete_ruleset`, `create_or_update_ruleset`, `enable_vulnerability_alerts`, `enable_automated_security_fixes`, `enable_private_vulnerability_reporting`, `create_label`, `update_label`, `delete_label`, `add_labels_to_issue`, `remove_label_from_issue`, `create_milestone`, `update_milestone`, `delete_milestone`, `add_reaction`, `delete_reaction`, `add_collaborator`, `remove_collaborator`, `create_webhook`, `update_webhook`, `delete_webhook`, `dispatch_workflow`, `cancel_workflow_run`, `rerun_workflow`, `create_or_update_variable`, `delete_variable`, `create_or_update_environment`, `delete_environment`, `replace_topics`, `fork_repo`, `create_from_template`, `set_custom_properties`, `reply_to_review_thread`, `resolve_review_thread`
+`create_issue`, `update_issue`, `create_issue_comment`, `create_pull_request`, `update_pull_request`, `merge_pull_request`, `close_pull_request`, `request_reviewers`, `create_commit`, `create_branch`, `delete_branch`, `create_tag`, `delete_tag`, `create_release`, `update_release`, `delete_release`, `create_repo`, `update_repo`, `create_ruleset`, `update_ruleset`, `delete_ruleset`, `create_or_update_ruleset`, `enable_vulnerability_alerts`, `enable_automated_security_fixes`, `enable_private_vulnerability_reporting`, `create_label`, `update_label`, `delete_label`, `add_labels_to_issue`, `remove_label_from_issue`, `create_milestone`, `update_milestone`, `delete_milestone`, `add_reaction`, `delete_reaction`, `add_collaborator`, `remove_collaborator`, `create_webhook`, `update_webhook`, `delete_webhook`, `dispatch_workflow`, `cancel_workflow_run`, `rerun_workflow`, `create_or_update_variable`, `delete_variable`, `create_or_update_environment`, `delete_environment`, `replace_topics`, `fork_repo`, `create_from_template`, `set_custom_properties`, `reply_to_review_thread`, `resolve_review_thread`, `create_org_ruleset`, `update_org_ruleset`, `delete_org_ruleset`, `create_or_update_org_ruleset`, `create_or_update_org_variable`, `delete_org_variable`, `create_or_update_org_custom_property`, `delete_org_custom_property`
+
+### Organization-Scoped Operations
+These 13 operations require `owner` (the organization login) and omit `repo`:
+- **Rulesets**: `list_org_rulesets`, `get_org_ruleset`, `create_org_ruleset`, `update_org_ruleset`, `delete_org_ruleset`, `create_or_update_org_ruleset`
+- **Actions variables**: `list_org_variables`, `create_or_update_org_variable`, `delete_org_variable`
+- **Actions secrets metadata (read-only)**: `list_org_secrets` (returns metadata only, never secret values)
+- **Custom property schemas**: `list_org_custom_properties`, `create_or_update_org_custom_property`, `delete_org_custom_property`
 
 ### Compound Operations
 `create_fork_pr` -- fork a repository, sync it with upstream, create a branch, commit files, and open a cross-repo pull request in a single action
@@ -294,6 +301,56 @@ actions:
 ### Repository Initialization in Signed-Commit Organizations
 
 When calling `create_repo` with `auto_init: true`, GitHub's REST `auto_init` option and the REST Contents API create unsigned initial commits when authenticated with personal access tokens or OAuth tokens (GraphQL `createCommitOnBranch` requires an existing branch HEAD OID, so it cannot initialize an empty repository). If an organization enforces signed commits or branch rulesets on initial creation and returns HTTP `409` or `422`, authenticate with a GitHub App installation token, configure a ruleset bypass actor for initial creation, or create the repository with `auto_init: false`.
+
+```yaml
+# Manage organization governance (rulesets, Actions variables, secrets metadata, custom properties)
+actions:
+  - provider: github
+    inputs:
+      operation: create_or_update_org_ruleset
+      owner: my-org
+      ruleset_name: org-main-protection
+      target: branch
+      enforcement: active
+      conditions:
+        repository_name:
+          include: ["~ALL"]
+          exclude: []
+        ref_name:
+          include: ["~DEFAULT_BRANCH"]
+          exclude: []
+      requires_commit_signatures: true
+  - provider: github
+    inputs:
+      operation: create_or_update_org_variable
+      owner: my-org
+      variable_name: DEPLOY_ENV
+      variable_value: staging
+      variable_visibility: selected
+      selected_repository_ids:
+        - 123456
+  - provider: github
+    inputs:
+      operation: create_or_update_org_custom_property
+      owner: my-org
+      property_name: tier
+      value_type: single_select
+      required: true
+      default_value: standard
+      allowed_values:
+        - critical
+        - standard
+      values_editable_by: org_actors
+
+resolvers:
+  org-secrets:
+    resolve:
+      with:
+        - provider: github
+          inputs:
+            operation: list_org_secrets
+            owner: my-org
+```
 
 ```yaml
 # Generic REST API call
