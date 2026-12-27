@@ -108,11 +108,19 @@ var allOperations = []string{
 	"add_reaction", "list_reactions", "delete_reaction",
 	// Collaborator operations (REST)
 	"list_collaborators", "add_collaborator", "remove_collaborator",
+	// Team operations (REST)
+	"list_org_teams", "get_org_team", "list_repo_teams", "add_or_update_repo_team", "remove_repo_team",
 	// Webhook operations (REST)
 	"list_webhooks", "create_webhook", "update_webhook", "delete_webhook",
 	// GitHub Actions operations (REST)
 	"dispatch_workflow", "list_workflow_runs", "cancel_workflow_run", "rerun_workflow",
+	"get_repo_actions_permissions", "set_repo_actions_permissions",
+	"get_org_actions_permissions", "set_org_actions_permissions",
+	"get_repo_workflow_permissions", "set_repo_workflow_permissions",
+	"get_org_workflow_permissions", "set_org_workflow_permissions",
 	"list_repo_variables", "create_or_update_variable", "delete_variable",
+	"list_environment_variables", "create_or_update_environment_variable", "delete_environment_variable",
+	"list_repo_secrets", "list_environment_secrets",
 	"list_environments", "create_or_update_environment", "delete_environment",
 	// Repository settings (REST)
 	"list_topics", "replace_topics",
@@ -145,25 +153,35 @@ var readOperations = map[string]bool{
 	"list_review_threads": true,
 	"list_pr_reviews":     true,
 	"list_check_runs":     true, "get_workflow_run": true, "get_job_logs": true,
-	"list_commit_pulls":          true,
-	"list_rulesets":              true,
-	"get_ruleset":                true,
-	"list_labels":                true,
-	"list_milestones":            true,
-	"list_reactions":             true,
-	"list_collaborators":         true,
-	"list_webhooks":              true,
-	"list_workflow_runs":         true,
-	"list_repo_variables":        true,
-	"list_environments":          true,
-	"list_topics":                true,
-	"list_custom_properties":     true,
-	"list_org_rulesets":          true,
-	"get_org_ruleset":            true,
-	"list_org_variables":         true,
-	"list_org_secrets":           true,
-	"list_org_custom_properties": true,
-	"state_load":                 true,
+	"list_commit_pulls":             true,
+	"list_rulesets":                 true,
+	"get_ruleset":                   true,
+	"list_labels":                   true,
+	"list_milestones":               true,
+	"list_reactions":                true,
+	"list_collaborators":            true,
+	"list_org_teams":                true,
+	"get_org_team":                  true,
+	"list_repo_teams":               true,
+	"list_webhooks":                 true,
+	"list_workflow_runs":            true,
+	"get_repo_actions_permissions":  true,
+	"get_org_actions_permissions":   true,
+	"get_repo_workflow_permissions": true,
+	"get_org_workflow_permissions":  true,
+	"list_repo_variables":           true,
+	"list_environment_variables":    true,
+	"list_repo_secrets":             true,
+	"list_environment_secrets":      true,
+	"list_environments":             true,
+	"list_topics":                   true,
+	"list_custom_properties":        true,
+	"list_org_rulesets":             true,
+	"get_org_ruleset":               true,
+	"list_org_variables":            true,
+	"list_org_secrets":              true,
+	"list_org_custom_properties":    true,
+	"state_load":                    true,
 }
 
 // noOwnerRepoOperations are operations that do not require owner or repo up front in execute().
@@ -191,6 +209,12 @@ var orgScopedOperations = map[string]bool{
 	"list_org_custom_properties":           true,
 	"create_or_update_org_custom_property": true,
 	"delete_org_custom_property":           true,
+	"list_org_teams":                       true,
+	"get_org_team":                         true,
+	"get_org_actions_permissions":          true,
+	"set_org_actions_permissions":          true,
+	"get_org_workflow_permissions":         true,
+	"set_org_workflow_permissions":         true,
 }
 
 // Provider implements GitHub API operations as a provider.
@@ -347,11 +371,16 @@ func newProvider(opts ...Option) *Provider {
 				"add_reaction", "delete_reaction",
 				// Collaborator mutations
 				"add_collaborator", "remove_collaborator",
+				// Team mutations
+				"add_or_update_repo_team", "remove_repo_team",
 				// Webhook mutations
 				"create_webhook", "update_webhook", "delete_webhook",
 				// GitHub Actions mutations
 				"dispatch_workflow", "cancel_workflow_run", "rerun_workflow",
+				"set_repo_actions_permissions", "set_org_actions_permissions",
+				"set_repo_workflow_permissions", "set_org_workflow_permissions",
 				"create_or_update_variable", "delete_variable",
+				"create_or_update_environment_variable", "delete_environment_variable",
 				"create_or_update_environment", "delete_environment",
 				// Repository settings mutations
 				"replace_topics",
@@ -454,11 +483,12 @@ func (*Plugin) DescribeWhatIf(_ context.Context, providerName string, inputs map
 	operation := strings.TrimSpace(getStringInput(inputs, "operation"))
 	owner := strings.TrimSpace(getStringInput(inputs, "owner"))
 	repo := strings.TrimSpace(getStringInput(inputs, "repo"))
+	if orgScopedOperations[operation] {
+		repo = ""
+	}
 
 	var target string
 	switch {
-	case orgScopedOperations[operation] && owner != "":
-		target = owner
 	case owner != "" && repo != "":
 		target = owner + "/" + repo
 	case owner != "":
@@ -763,6 +793,18 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 	case "remove_collaborator":
 		result, err = p.executeRemoveCollaborator(ctx, client, apiBase, owner, repo, inputs)
 
+	// --- Team operations (REST) ---
+	case "list_org_teams":
+		result, err = p.executeListOrgTeams(ctx, client, apiBase, owner, inputs)
+	case "get_org_team":
+		result, err = p.executeGetOrgTeam(ctx, client, apiBase, owner, inputs)
+	case "list_repo_teams":
+		result, err = p.executeListRepoTeams(ctx, client, apiBase, owner, repo, inputs)
+	case "add_or_update_repo_team":
+		result, err = p.executeAddOrUpdateRepoTeam(ctx, client, apiBase, owner, repo, inputs)
+	case "remove_repo_team":
+		result, err = p.executeRemoveRepoTeam(ctx, client, apiBase, owner, repo, inputs)
+
 	// --- Webhook operations (REST) ---
 	case "list_webhooks":
 		result, err = p.executeListWebhooks(ctx, client, apiBase, owner, repo, inputs)
@@ -782,12 +824,38 @@ func (p *Provider) execute(ctx context.Context, inputs map[string]any) (*sdkprov
 		result, err = p.executeCancelWorkflowRun(ctx, client, apiBase, owner, repo, inputs)
 	case "rerun_workflow":
 		result, err = p.executeRerunWorkflow(ctx, client, apiBase, owner, repo, inputs)
+	case "get_repo_actions_permissions":
+		result, err = p.executeGetRepoActionsPermissions(ctx, client, apiBase, owner, repo)
+	case "set_repo_actions_permissions":
+		result, err = p.executeSetRepoActionsPermissions(ctx, client, apiBase, owner, repo, inputs)
+	case "get_org_actions_permissions":
+		result, err = p.executeGetOrgActionsPermissions(ctx, client, apiBase, owner)
+	case "set_org_actions_permissions":
+		result, err = p.executeSetOrgActionsPermissions(ctx, client, apiBase, owner, inputs)
+	case "get_repo_workflow_permissions":
+		result, err = p.executeGetRepoWorkflowPermissions(ctx, client, apiBase, owner, repo)
+	case "set_repo_workflow_permissions":
+		result, err = p.executeSetRepoWorkflowPermissions(ctx, client, apiBase, owner, repo, inputs)
+	case "get_org_workflow_permissions":
+		result, err = p.executeGetOrgWorkflowPermissions(ctx, client, apiBase, owner)
+	case "set_org_workflow_permissions":
+		result, err = p.executeSetOrgWorkflowPermissions(ctx, client, apiBase, owner, inputs)
 	case "list_repo_variables":
 		result, err = p.executeListRepoVariables(ctx, client, apiBase, owner, repo, inputs)
 	case "create_or_update_variable":
 		result, err = p.executeCreateOrUpdateVariable(ctx, client, apiBase, owner, repo, inputs)
 	case "delete_variable":
 		result, err = p.executeDeleteVariable(ctx, client, apiBase, owner, repo, inputs)
+	case "list_environment_variables":
+		result, err = p.executeListEnvironmentVariables(ctx, client, apiBase, owner, repo, inputs)
+	case "create_or_update_environment_variable":
+		result, err = p.executeCreateOrUpdateEnvironmentVariable(ctx, client, apiBase, owner, repo, inputs)
+	case "delete_environment_variable":
+		result, err = p.executeDeleteEnvironmentVariable(ctx, client, apiBase, owner, repo, inputs)
+	case "list_repo_secrets":
+		result, err = p.executeListRepoSecrets(ctx, client, apiBase, owner, repo, inputs)
+	case "list_environment_secrets":
+		result, err = p.executeListEnvironmentSecrets(ctx, client, apiBase, owner, repo, inputs)
 	case "list_environments":
 		result, err = p.executeListEnvironments(ctx, client, apiBase, owner, repo, inputs)
 	case "create_or_update_environment":
@@ -1185,8 +1253,9 @@ func (p *Provider) doRESTRequestWithHeaders(ctx context.Context, client *httpc.C
 		return nil, resp.Header, re
 	}
 
-	// Mutating REST endpoints such as 204 No Content and 201 Created on variable creation may return empty bodies.
-	if resp.StatusCode == http.StatusNoContent || (method != http.MethodGet && len(bytes.TrimSpace(respBody)) == 0) {
+	// Mutating 2xx REST endpoints such as 204 No Content and 201 Created on variable creation may return empty bodies.
+	if resp.StatusCode == http.StatusNoContent ||
+		(method != http.MethodGet && resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices && len(bytes.TrimSpace(respBody)) == 0) {
 		return map[string]any{}, resp.Header, nil
 	}
 
@@ -1506,9 +1575,11 @@ func buildInputSchema() *jsonschema.Schema {
 			"reaction_id": sdkhelper.IntProp("Reaction ID for delete_reaction", sdkhelper.WithMinimum(1)),
 			"comment_id":  sdkhelper.IntProp("Comment ID for reaction/comment operations", sdkhelper.WithMinimum(1)),
 
-			// --- Collaborator fields ---
+			// --- Collaborator & Team fields ---
 			"username":   sdkhelper.StringProp("GitHub username for collaborator operations", sdkhelper.WithMaxLength(200)),
-			"permission": sdkhelper.StringProp("Permission level for collaborators", sdkhelper.WithEnum("pull", "triage", "push", "maintain", "admin")),
+			"permission": sdkhelper.StringProp("Permission level for collaborator or repository team operations", sdkhelper.WithEnum("pull", "triage", "push", "maintain", "admin")),
+			"team_slug":  sdkhelper.StringProp("Team slug for team operations (e.g. platform-team)", sdkhelper.WithMaxLength(200)),
+			"team_org":   sdkhelper.StringProp("Organization owning the team for cross-org team operations (defaults to owner)", sdkhelper.WithMaxLength(200)),
 
 			// --- Webhook fields ---
 			"webhook_url": sdkhelper.StringProp("Payload URL for the webhook", sdkhelper.WithFormat("uri")),
@@ -1531,10 +1602,28 @@ func buildInputSchema() *jsonschema.Schema {
 				sdkhelper.WithEnum("completed", "action_required", "cancelled", "failure", "neutral",
 					"skipped", "stale", "success", "timed_out", "in_progress", "queued", "requested", "waiting"),
 			),
+			"actions_enabled": sdkhelper.BoolProp("Enable or disable GitHub Actions (required for set_repo_actions_permissions; maps true->'all' and false->'none' on set_org_actions_permissions when enabled_repositories is omitted)"),
+			"enabled_repositories": sdkhelper.StringProp("Repositories allowed to run GitHub Actions in an organization (for set_org_actions_permissions)",
+				sdkhelper.WithEnum("all", "none", "selected"),
+			),
+			"allowed_actions": sdkhelper.StringProp("Allowed actions and reusable workflows policy (for set_repo_actions_permissions and set_org_actions_permissions)",
+				sdkhelper.WithEnum("all", "local_only", "selected"),
+			),
+			"sha_pinning_required": sdkhelper.BoolProp("Require actions to be pinned to a full-length commit SHA (for set_repo_actions_permissions and set_org_actions_permissions)"),
+			"github_owned_allowed": sdkhelper.BoolProp("Allow GitHub-owned actions when allowed_actions is 'selected'"),
+			"verified_allowed":     sdkhelper.BoolProp("Allow actions from verified creators when allowed_actions is 'selected'"),
+			"patterns_allowed": sdkhelper.ArrayProp("Allowed action/workflow patterns (e.g. 'org/action@*') when allowed_actions is 'selected'",
+				sdkhelper.WithItems(sdkhelper.StringProp("Action or reusable workflow pattern")),
+				sdkhelper.WithMaxItems(100),
+			),
+			"default_workflow_permissions": sdkhelper.StringProp("Default GITHUB_TOKEN permission level for workflows (for set_repo_workflow_permissions and set_org_workflow_permissions)",
+				sdkhelper.WithEnum("read", "write"),
+			),
+			"can_approve_pull_request_reviews": sdkhelper.BoolProp("Allow GitHub Actions to create and approve pull requests (for set_repo_workflow_permissions and set_org_workflow_permissions)"),
 
 			// --- Variable fields ---
-			"variable_name":  sdkhelper.StringProp("Repository or organization Actions variable name", sdkhelper.WithMaxLength(200)),
-			"variable_value": sdkhelper.StringProp("Repository or organization Actions variable value", sdkhelper.WithMaxLength(65536)),
+			"variable_name":  sdkhelper.StringProp("Repository, environment, or organization Actions variable name", sdkhelper.WithMaxLength(200)),
+			"variable_value": sdkhelper.StringProp("Repository, environment, or organization Actions variable value", sdkhelper.WithMaxLength(65536)),
 			"variable_visibility": sdkhelper.StringProp("Visibility for an organization Actions variable (create defaults to private when omitted; update leaves visibility unchanged when omitted)",
 				sdkhelper.WithEnum("all", "private", "selected"),
 			),
@@ -1545,8 +1634,19 @@ func buildInputSchema() *jsonschema.Schema {
 			),
 
 			// --- Environment fields ---
-			"environment_name": sdkhelper.StringProp("Deployment environment name", sdkhelper.WithMaxLength(200)),
-			"wait_timer":       sdkhelper.IntProp("Wait timer in minutes before deployments proceed", sdkhelper.WithMinimum(0), sdkhelper.WithMaximum(maxEnvironmentWaitTimer)),
+			"environment_name":    sdkhelper.StringProp("Deployment environment name", sdkhelper.WithMaxLength(255)),
+			"wait_timer":          sdkhelper.IntProp("Wait timer in minutes before deployments proceed", sdkhelper.WithMinimum(0), sdkhelper.WithMaximum(maxEnvironmentWaitTimer)),
+			"prevent_self_review": sdkhelper.BoolProp("Prevent users from approving deployments they triggered (for create_or_update_environment)"),
+			"deployment_branch_policy": {
+				Description: "Deployment branch policy for create_or_update_environment ({protected_branches: bool, custom_branch_policies: bool}, or null to clear branch restrictions)",
+				Types:       []string{"object", "null"},
+				Required:    []string{"protected_branches", "custom_branch_policies"},
+				Properties: map[string]*jsonschema.Schema{
+					"protected_branches":     sdkhelper.BoolProp("Restrict deployments to branches matching branch protection rules"),
+					"custom_branch_policies": sdkhelper.BoolProp("Restrict deployments to branches matching custom deployment branch policies"),
+				},
+				AdditionalProperties: &jsonschema.Schema{Not: &jsonschema.Schema{}},
+			},
 			"reviewers": sdkhelper.ArrayProp("Reviewer usernames or '@copilot' alias (for request_reviewers), or required reviewer objects (for create_or_update_environment)",
 				sdkhelper.WithItems(&jsonschema.Schema{
 					Description: "Reviewer username or '@copilot' alias string (for request_reviewers), or reviewer object (for create_or_update_environment)",
@@ -1921,6 +2021,40 @@ allowed_values:
   - standard
 description: Service criticality tier
 values_editable_by: org_actors`,
+		},
+		{
+			Name:        "Grant a team repository permission",
+			Description: "Assign repository permissions to an organization team",
+			YAML: `operation: add_or_update_repo_team
+owner: my-org
+repo: my-repo
+team_slug: platform-engineers
+permission: maintain`,
+		},
+		{
+			Name:        "Lock down repository Actions permissions",
+			Description: "Restrict Actions to selected actions with SHA pinning",
+			YAML: `operation: set_repo_actions_permissions
+owner: my-org
+repo: my-repo
+actions_enabled: true
+allowed_actions: selected
+sha_pinning_required: true
+github_owned_allowed: true
+verified_allowed: false`,
+		},
+		{
+			Name:        "Configure a protected deployment environment",
+			Description: "Require self-review prevention and protected branches on a deployment environment",
+			YAML: `operation: create_or_update_environment
+owner: my-org
+repo: my-repo
+environment_name: production
+wait_timer: 15
+prevent_self_review: true
+deployment_branch_policy:
+  protected_branches: true
+  custom_branch_policies: false`,
 		},
 	}
 }
